@@ -4,6 +4,12 @@
   "name": "dart-practice-manager",
   "main": "src/worker.ts",
   "compatibility_date": "2026-12-09",
+  "keep_vars": true,
+  "secrets": {
+    "required": [
+      "GOOGLE_SERVICE_ACCOUNT_JSON_V2"
+    ]
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
