@@ -3,7 +3,8 @@ interface Env {
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
-  GOOGLE_SERVICE_ACCOUNT_JSON_V2: string;
+  GOOGLE_SERVICE_ACCOUNT_JSON_V2?: string;
+  GOOGLE_SERVICE_ACCOUNT_JSON?: string;
 }
 
 const PROJECT_ID = "dart-01-8cea6";
@@ -153,6 +154,14 @@ const json = (data: unknown, status = 200) =>
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/api/env-check") {
+      return json({
+        bindingNames: Object.keys(env),
+        v2Exists: typeof env.GOOGLE_SERVICE_ACCOUNT_JSON_V2 === "string",
+        oldExists: typeof env.GOOGLE_SERVICE_ACCOUNT_JSON === "string"
+      });
+    }
 
     if (url.pathname === "/api/health") {
       if (request.method !== "GET") {
