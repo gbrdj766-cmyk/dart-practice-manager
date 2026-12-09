@@ -11,7 +11,9 @@ const encoder = new TextEncoder();
 
 function base64url(bytes: Uint8Array): string {
   let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
   return btoa(binary)
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
@@ -25,37 +27,72 @@ function pemToBuffer(pem: string): ArrayBuffer {
     .replace(/\s/g, "");
 
   const binary = atob(base64);
-  const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+  const bytes = Uint8Array.from(
+    binary,
+    c => c.charCodeAt(0)
+  );
+
   return bytes.buffer;
 }
 
 async function getGoogleAccessToken(env: Env): Promise<string> {
-  const account = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+    throw new Error("SECRET_MISSING");
+  }
+
+  let account: {
+    client_email: string;
+    private_key: string;
+  };
+
+  try {
+    account = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  } catch {
+    throw new Error("SERVICE_ACCOUNT_JSON_INVALID");
+  }
+
+  if (!account.client_email || !account.private_key) {
+    throw new Error("SERVICE_ACCOUNT_FIELDS_MISSING");
+  }
+
   const now = Math.floor(Date.now() / 1000);
 
   const header = base64url(
-    encoder.encode(JSON.stringify({ alg: "RS256", typ: "JWT" }))
+    encoder.encode(
+      JSON.stringify({ alg: "RS256", typ: "JWT" })
+    )
   );
 
   const payload = base64url(
-    encoder.encode(JSON.stringify({
-      iss: account.client_email,
-      scope: "https://www.googleapis.com/auth/datastore",
-      aud: "https://oauth2.googleapis.com/token",
-      iat: now,
-      exp: now + 3600
-    }))
+    encoder.encode(
+      JSON.stringify({
+        iss: account.client_email,
+        scope: "https://www.googleapis.com/auth/datastore",
+        aud: "https://oauth2.googleapis.com/token",
+        iat: now,
+        exp: now + 3600
+      })
+    )
   );
 
   const unsigned = `${header}.${payload}`;
 
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    pemToBuffer(account.private_key),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  let key: CryptoKey;
+
+  try {
+    key = await crypto.subtle.importKey(
+      "pkcs8",
+      pemToBuffer(account.private_key),
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        hash: "SHA-256"
+      },
+      false,
+      ["sign"]
+    );
+  } catch {
+    throw new Error("PRIVATE_KEY_INVALID");
+  }
 
   const signature = new Uint8Array(
     await crypto.subtle.sign(
@@ -65,29 +102,41 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
     )
   );
 
-  const assertion = `${unsigned}.${base64url(signature)}`;
+  const assertion =
+    `${unsigned}.${base64url(signature)}`;
 
-  const response = await fetch(
-    "https://oauth2.googleapis.com/token",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: new URLSearchParams({
-        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-        assertion
-      })
-    }
-  );
+  let response: Response;
+
+  try {
+    response = await fetch(
+      "https://oauth2.googleapis.com/token",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          grant_type:
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+          assertion
+        })
+      }
+    );
+  } catch {
+    throw new Error("GOOGLE_AUTH_NETWORK_ERROR");
+  }
 
   if (!response.ok) {
-    throw new Error("Google authentication failed");
+    throw new Error(`GOOGLE_AUTH_HTTP_${response.status}`);
   }
 
   const result = await response.json() as {
-    access_token: string;
+    access_token?: string;
   };
+
+  if (!result.access_token) {
+    throw new Error("GOOGLE_TOKEN_MISSING");
+  }
 
   return result.access_token;
 }
@@ -110,9 +159,21 @@ export default {
         return json({ ok: false }, 405);
       }
 
-      try {
-        const token = await getGoogleAccessToken(env);
+      let token: string;
 
+      try {
+        token = await getGoogleAccessToken(env);
+      } catch (error) {
+        return json({
+          ok: false,
+          stage: "google_authentication",
+          error: error instanceof Error
+            ? error.message
+            : "UNKNOWN_ERROR"
+        }, 500);
+      }
+
+      try {
         const check = await fetch(
           `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents:runQuery`,
           {
@@ -123,7 +184,9 @@ export default {
             },
             body: JSON.stringify({
               structuredQuery: {
-                from: [{ collectionId: "_worker_healthcheck" }],
+                from: [
+                  { collectionId: "_worker_healthcheck" }
+                ],
                 limit: 1
               }
             })
@@ -131,7 +194,11 @@ export default {
         );
 
         if (!check.ok) {
-          throw new Error("Firestore access failed");
+          return json({
+            ok: false,
+            stage: "firestore",
+            error: `FIRESTORE_HTTP_${check.status}`
+          }, 500);
         }
 
         return json({
@@ -139,16 +206,21 @@ export default {
           authentication: "connected",
           firestore: "connected"
         });
+
       } catch {
         return json({
           ok: false,
-          error: "CONNECTION_FAILED"
+          stage: "firestore",
+          error: "FIRESTORE_NETWORK_ERROR"
         }, 500);
       }
     }
 
     if (url.pathname.startsWith("/api/")) {
-      return json({ ok: false, error: "NOT_FOUND" }, 404);
+      return json({
+        ok: false,
+        error: "NOT_FOUND"
+      }, 404);
     }
 
     return env.ASSETS.fetch(request);
