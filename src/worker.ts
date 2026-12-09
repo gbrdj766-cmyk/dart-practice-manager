@@ -3,7 +3,7 @@ interface Env {
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
-  GOOGLE_SERVICE_ACCOUNT_JSON: string;
+  GOOGLE_SERVICE_ACCOUNT_JSON_V2: string;
 }
 
 const PROJECT_ID = "dart-01-8cea6";
@@ -36,7 +36,7 @@ function pemToBuffer(pem: string): ArrayBuffer {
 }
 
 async function getGoogleAccessToken(env: Env): Promise<string> {
-  if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+  if (!env.GOOGLE_SERVICE_ACCOUNT_JSON_V2) {
     throw new Error("SECRET_MISSING");
   }
 
@@ -46,7 +46,7 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   };
 
   try {
-    account = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON);
+    account = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON_V2);
   } catch {
     throw new Error("SERVICE_ACCOUNT_JSON_INVALID");
   }
