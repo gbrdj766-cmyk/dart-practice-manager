@@ -235,7 +235,10 @@ async function getMeeting(
   token: string,
   meetingId: string
 ): Promise<Record<string, unknown> | null> {
-  const response = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}`);
+  const response = await firestoreRequest(
+    token,
+    `/meetings/${encodeURIComponent(meetingId)}`
+  );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error('MEETING_READ_FAILED');
   const document = await response.json() as {
@@ -263,15 +266,13 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
               value: { stringValue: uid },
             },
           },
-          orderBy: [{
-            field: { fieldPath: 'createdAt' },
-            direction: 'DESCENDING',
-          }],
         },
       }),
     });
 
-    if (!response.ok) return json({ error: 'MEETING_LIST_FAILED' }, 500);
+    if (!response.ok) {
+      return json({ error: 'MEETING_LIST_FAILED' }, 500);
+    }
 
     const rows = await response.json() as Array<{
       document?: {
@@ -289,7 +290,10 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
           title: data.title,
           createdAt: data.createdAt,
         };
-      });
+      })
+      .sort((a, b) =>
+        String(b.createdAt).localeCompare(String(a.createdAt))
+      );
 
     return json({ meetings });
   }
@@ -483,7 +487,10 @@ export default {
         const response = await firestoreRequest(token, ':runQuery', {
           method: 'POST',
           body: JSON.stringify({
-            structuredQuery: { from: [{ collectionId: 'meetings' }], limit: 1 },
+            structuredQuery: {
+              from: [{ collectionId: 'meetings' }],
+              limit: 1,
+            },
           }),
         });
         if (!response.ok) throw new Error('FIRESTORE_FAILED');
