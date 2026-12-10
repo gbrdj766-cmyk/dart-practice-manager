@@ -3,8 +3,9 @@ interface Env {
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
-  GOOGLE_SERVICE_ACCOUNT_JSON_V2?: string;
-  GOOGLE_SERVICE_ACCOUNT_JSON?: string;
+  GOOGLE_SERVICE_ACCOUNT_JSON_V2: {
+    get(): Promise<string>;
+  };
 }
 
 const PROJECT_ID = "dart-01-8cea6";
@@ -37,8 +38,16 @@ function pemToBuffer(pem: string): ArrayBuffer {
 }
 
 async function getGoogleAccessToken(env: Env): Promise<string> {
-  if (!env.GOOGLE_SERVICE_ACCOUNT_JSON_V2) {
-    throw new Error("SECRET_MISSING");
+  let secretJson: string;
+
+  try {
+    secretJson = await env.GOOGLE_SERVICE_ACCOUNT_JSON_V2.get();
+  } catch {
+    throw new Error("SECRETS_STORE_READ_FAILED");
+  }
+
+  if (!secretJson) {
+    throw new Error("SECRET_EMPTY");
   }
 
   let account: {
@@ -47,7 +56,7 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   };
 
   try {
-    account = JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON_V2);
+    account = JSON.parse(secretJson);
   } catch {
     throw new Error("SERVICE_ACCOUNT_JSON_INVALID");
   }
@@ -158,8 +167,8 @@ export default {
     if (url.pathname === "/api/env-check") {
       return json({
         bindingNames: Object.keys(env),
-        v2Exists: typeof env.GOOGLE_SERVICE_ACCOUNT_JSON_V2 === "string",
-        oldExists: typeof env.GOOGLE_SERVICE_ACCOUNT_JSON === "string"
+        secretsStoreBinding:
+          typeof env.GOOGLE_SERVICE_ACCOUNT_JSON_V2?.get === "function"
       });
     }
 

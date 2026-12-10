@@ -5,6 +5,13 @@
   "main": "src/worker.ts",
   "compatibility_date": "2026-12-09",
   "keep_vars": true,
+  "secrets_store_secrets": [
+    {
+      "binding": "GOOGLE_SERVICE_ACCOUNT_JSON_V2",
+      "store_id": "b7506187a7344006927157c493a9ce23",
+      "secret_name": "dart-worker-key"
+    }
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
