@@ -4,9 +4,15 @@ import { signInAnonymously, getIdToken } from 'firebase/auth';
 import { auth } from './firebase';
 
 type Meeting = {
-  id: number;
+  id: string;
   title: string;
   createdAt: string;
+};
+
+type CreatedAccess = {
+  title: string;
+  participantCode: string;
+  adminCode: string;
 };
 
 export default function App() {
@@ -15,6 +21,9 @@ export default function App() {
   const [showCreate, setShowCreate] = useState(false);
   const [authStatus, setAuthStatus] = useState('認証を確認しています...');
   const [authError, setAuthError] = useState('');
+  const [idToken, setIdToken] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [createdAccess, setCreatedAccess] = useState<CreatedAccess | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -22,32 +31,48 @@ export default function App() {
     async function connect() {
       try {
         const credential = await signInAnonymously(auth);
-        const idToken = await getIdToken(credential.user);
+        const token = await getIdToken(credential.user);
 
         const response = await fetch('/api/session', {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${idToken}`,
+            Authorization: `Bearer ${token}`,
           },
         });
 
-        const result = await response.json() as {
-          ok?: boolean;
+        const sessionResult = await response.json() as {
           authenticated?: boolean;
           error?: string;
         };
 
-        if (!response.ok || !result.authenticated) {
-          throw new Error(result.error || '認証確認に失敗しました');
+        if (!response.ok || !sessionResult.authenticated) {
+          throw new Error(sessionResult.error || '認証確認に失敗しました');
+        }
+
+        const meetingsResponse = await fetch('/api/meetings', {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        const meetingsResult = await meetingsResponse.json() as {
+          meetings?: Meeting[];
+          error?: string;
+        };
+
+        if (!meetingsResponse.ok) {
+          throw new Error(meetingsResult.error || '練習会一覧を取得できませんでした');
         }
 
         if (active) {
-          setAuthStatus('認証済み');
+          setIdToken(token);
+          setMeetings(meetingsResult.meetings || []);
+          setAuthStatus('認証済み・Firestore接続済み');
           setAuthError('');
         }
       } catch (error) {
         if (active) {
-          setAuthStatus('認証できませんでした');
+          setAuthStatus('接続できませんでした');
           setAuthError(
             error instanceof Error ? error.message : '不明なエラー'
           );
@@ -62,7 +87,7 @@ export default function App() {
     };
   }, []);
 
-  function createMeeting() {
+  async function createMeeting() {
     const name = title.trim();
 
     if (!name) {
@@ -70,17 +95,55 @@ export default function App() {
       return;
     }
 
-    setMeetings((current) => [
-      ...current,
-      {
-        id: Date.now(),
-        title: name,
-        createdAt: new Date().toLocaleDateString('ja-JP'),
-      },
-    ]);
+    if (!idToken) {
+      alert('認証が完了していません。');
+      return;
+    }
 
-    setTitle('');
-    setShowCreate(false);
+    setSaving(true);
+    setAuthError('');
+
+    try {
+      const response = await fetch('/api/meetings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ title: name }),
+      });
+
+      const result = await response.json() as {
+        meeting?: Meeting;
+        participantCode?: string;
+        adminCode?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !result.meeting) {
+        throw new Error(result.error || '練習会を作成できませんでした');
+      }
+
+      setMeetings((current) => [
+        result.meeting!,
+        ...current.filter((meeting) => meeting.id !== result.meeting!.id),
+      ]);
+
+      setCreatedAccess({
+        title: result.meeting.title,
+        participantCode: result.participantCode || '',
+        adminCode: result.adminCode || '',
+      });
+
+      setTitle('');
+      setShowCreate(false);
+    } catch (error) {
+      setAuthError(
+        error instanceof Error ? error.message : '不明なエラー'
+      );
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -116,6 +179,43 @@ export default function App() {
         )}
       </section>
 
+      {createdAccess && (
+        <section style={{
+          border: '2px solid #1769aa',
+          padding: 16,
+          borderRadius: 12,
+          marginBottom: 24,
+        }}>
+          <h2 style={{ fontSize: 19, marginTop: 0 }}>
+            練習会を作成しました
+          </h2>
+          <p>{createdAccess.title}</p>
+          <p>参加者用コード</p>
+          <p style={{ fontSize: 22, fontWeight: 'bold', letterSpacing: 2 }}>
+            {createdAccess.participantCode || '取得できませんでした'}
+          </p>
+          <p>管理者用コード</p>
+          <p style={{ fontSize: 22, fontWeight: 'bold', letterSpacing: 2 }}>
+            {createdAccess.adminCode || '取得できませんでした'}
+          </p>
+          <p style={{ fontSize: 13, color: '#666' }}>
+            このコードは作成時に表示されます。忘れないように控えてください。
+          </p>
+          <button
+            onClick={() => setCreatedAccess(null)}
+            style={{
+              padding: 10,
+              border: '1px solid #bbb',
+              borderRadius: 8,
+              background: 'white',
+              width: '100%',
+            }}
+          >
+            閉じる
+          </button>
+        </section>
+      )}
+
       <section style={{
         background: '#f4f5f7',
         padding: 20,
@@ -131,6 +231,7 @@ export default function App() {
 
         <button
           onClick={() => setShowCreate(!showCreate)}
+          disabled={!idToken}
           style={{
             background: '#222',
             color: 'white',
@@ -139,6 +240,7 @@ export default function App() {
             padding: '12px 18px',
             fontSize: 15,
             width: '100%',
+            opacity: idToken ? 1 : 0.5,
           }}
         >
           ＋ 新しい練習会を作成
@@ -165,6 +267,7 @@ export default function App() {
             />
             <button
               onClick={createMeeting}
+              disabled={saving}
               style={{
                 background: '#1769aa',
                 color: 'white',
@@ -173,9 +276,10 @@ export default function App() {
                 padding: 12,
                 width: '100%',
                 fontSize: 15,
+                opacity: saving ? 0.5 : 1,
               }}
             >
-              作成する
+              {saving ? '保存中...' : '作成する'}
             </button>
           </div>
         )}
