@@ -20,6 +20,26 @@ type CreatedAccess = {
   adminCode: string;
 };
 
+const inputStyle = {
+  boxSizing: 'border-box' as const,
+  width: '100%',
+  padding: 12,
+  border: '1px solid #bbb',
+  borderRadius: 8,
+  fontSize: 16,
+  marginBottom: 10,
+};
+
+const buttonStyle = {
+  width: '100%',
+  padding: 12,
+  border: 0,
+  borderRadius: 8,
+  fontSize: 15,
+  background: '#1769aa',
+  color: 'white',
+};
+
 export default function App() {
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [title, setTitle] = useState('');
@@ -31,11 +51,18 @@ export default function App() {
   const [createdAccess, setCreatedAccess] = useState<CreatedAccess | null>(null);
 
   const [selectedMeeting, setSelectedMeeting] = useState<Meeting | null>(null);
+
   const [participantCode, setParticipantCode] = useState('');
   const [participantName, setParticipantName] = useState('');
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [participantStatus, setParticipantStatus] = useState('');
+  const [participantAuthenticated, setParticipantAuthenticated] = useState(false);
   const [participantLoading, setParticipantLoading] = useState(false);
+
+  const [adminCode, setAdminCode] = useState('');
+  const [adminStatus, setAdminStatus] = useState('');
+  const [adminAuthenticated, setAdminAuthenticated] = useState(false);
+  const [adminLoading, setAdminLoading] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -183,8 +210,10 @@ export default function App() {
       }
 
       setParticipants(result.participants || []);
+      setParticipantAuthenticated(true);
       setParticipantStatus('認証しました。参加者を登録できます。');
     } catch (error) {
+      setParticipantAuthenticated(false);
       setParticipants([]);
       setParticipantStatus(error instanceof Error ? error.message : 'エラーが発生しました');
     } finally {
@@ -196,6 +225,7 @@ export default function App() {
     const name = participantName.trim();
 
     if (!selectedMeeting || !idToken) return;
+
     if (!name) {
       setParticipantStatus('参加者名を入力してください。');
       return;
@@ -246,12 +276,70 @@ export default function App() {
     }
   }
 
+  async function checkAdminCode() {
+    if (!selectedMeeting || !idToken || !adminCode.trim()) {
+      setAdminStatus('管理用コードを入力してください。');
+      return;
+    }
+
+    setAdminLoading(true);
+    setAdminStatus('');
+
+    try {
+      const response = await fetch(
+        `/api/meetings/${encodeURIComponent(selectedMeeting.id)}/admin-check`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            adminCode: adminCode.trim().toUpperCase(),
+          }),
+        }
+      );
+
+      const result = await response.json() as {
+        authorized?: boolean;
+        error?: string;
+      };
+
+      if (!response.ok || !result.authorized) {
+        if (result.error === 'INVALID_ADMIN_CODE') {
+          throw new Error('管理用コードが違います。');
+        }
+        throw new Error(result.error || '管理者認証に失敗しました');
+      }
+
+      setAdminAuthenticated(true);
+      setAdminStatus('管理者認証に成功しました。');
+    } catch (error) {
+      setAdminAuthenticated(false);
+      setAdminStatus(error instanceof Error ? error.message : 'エラーが発生しました');
+    } finally {
+      setAdminLoading(false);
+    }
+  }
+
   function openMeeting(meeting: Meeting) {
     setSelectedMeeting(meeting);
+
     setParticipantCode('');
     setParticipantName('');
     setParticipants([]);
     setParticipantStatus('');
+    setParticipantAuthenticated(false);
+
+    setAdminCode('');
+    setAdminStatus('');
+    setAdminAuthenticated(false);
+  }
+
+  function closeMeeting() {
+    setSelectedMeeting(null);
+    setParticipantAuthenticated(false);
+    setAdminAuthenticated(false);
   }
 
   return (
@@ -294,17 +382,21 @@ export default function App() {
         }}>
           <h2 style={{ fontSize: 19, marginTop: 0 }}>練習会を作成しました</h2>
           <p>{createdAccess.title}</p>
+
           <p>参加者用コード</p>
           <p style={{ fontSize: 22, fontWeight: 'bold', letterSpacing: 2 }}>
             {createdAccess.participantCode || '取得できませんでした'}
           </p>
+
           <p>管理者用コード</p>
           <p style={{ fontSize: 22, fontWeight: 'bold', letterSpacing: 2 }}>
             {createdAccess.adminCode || '取得できませんでした'}
           </p>
+
           <p style={{ fontSize: 13, color: '#666' }}>
             コードを忘れないように控えてください。
           </p>
+
           <button
             onClick={() => setCreatedAccess(null)}
             style={{
@@ -330,6 +422,7 @@ export default function App() {
         <p style={{ color: '#666', fontSize: 14 }}>
           練習会を作成して、参加者や対戦結果を管理します。
         </p>
+
         <button
           onClick={() => setShowCreate(!showCreate)}
           disabled={!idToken}
@@ -354,28 +447,12 @@ export default function App() {
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               placeholder="例：12月ダーツ練習会"
-              style={{
-                boxSizing: 'border-box',
-                width: '100%',
-                padding: 12,
-                border: '1px solid #bbb',
-                borderRadius: 8,
-                fontSize: 16,
-                marginBottom: 12,
-              }}
+              style={inputStyle}
             />
             <button
               onClick={createMeeting}
               disabled={saving}
-              style={{
-                background: '#1769aa',
-                color: 'white',
-                border: 0,
-                borderRadius: 8,
-                padding: 12,
-                width: '100%',
-                fontSize: 15,
-              }}
+              style={buttonStyle}
             >
               {saving ? '保存中...' : '作成する'}
             </button>
@@ -385,6 +462,7 @@ export default function App() {
 
       <section>
         <h2 style={{ fontSize: 19 }}>練習会一覧</h2>
+
         {meetings.length === 0 ? (
           <p style={{
             color: '#888',
@@ -412,17 +490,9 @@ export default function App() {
               </p>
               <button
                 onClick={() => openMeeting(meeting)}
-                style={{
-                  width: '100%',
-                  padding: 11,
-                  background: '#1769aa',
-                  color: 'white',
-                  border: 0,
-                  borderRadius: 8,
-                  fontSize: 15,
-                }}
+                style={buttonStyle}
               >
-                参加者を管理する
+                参加者・管理者メニュー
               </button>
             </article>
           ))
@@ -436,101 +506,133 @@ export default function App() {
           borderRadius: 12,
           padding: 18,
         }}>
-          <h2 style={{ fontSize: 20, marginTop: 0 }}>参加者登録</h2>
-          <p style={{ fontWeight: 'bold' }}>{selectedMeeting.title}</p>
-          <p style={{ fontSize: 14, color: '#666' }}>
-            参加者用コードを入力して認証してください。
-          </p>
-          <input
-            value={participantCode}
-            onChange={(event) => setParticipantCode(event.target.value)}
-            placeholder="参加者用コード"
-            autoComplete="off"
-            style={{
-              boxSizing: 'border-box',
-              width: '100%',
-              padding: 12,
-              border: '1px solid #bbb',
-              borderRadius: 8,
-              fontSize: 16,
-              marginBottom: 10,
-            }}
-          />
+          <h2 style={{ fontSize: 20, marginTop: 0 }}>
+            {selectedMeeting.title}
+          </h2>
+
+          <section style={{
+            background: '#f4f5f7',
+            padding: 15,
+            borderRadius: 10,
+            marginBottom: 20,
+          }}>
+            <h3 style={{ marginTop: 0 }}>参加者登録</h3>
+            <p style={{ fontSize: 14, color: '#666' }}>
+              参加者用コードを入力して認証してください。
+            </p>
+
+            <input
+              value={participantCode}
+              onChange={(event) => setParticipantCode(event.target.value)}
+              placeholder="参加者用コード"
+              autoComplete="off"
+              style={inputStyle}
+            />
+
+            <button
+              onClick={loadParticipants}
+              disabled={participantLoading}
+              style={{
+                ...buttonStyle,
+                background: '#222',
+              }}
+            >
+              {participantLoading ? '確認中...' : '参加者用コードを確認'}
+            </button>
+
+            {participantStatus && (
+              <p style={{ fontSize: 14, color: '#1769aa' }}>
+                {participantStatus}
+              </p>
+            )}
+
+            {participantAuthenticated && (
+              <>
+                <div style={{ marginTop: 20 }}>
+                  <strong>参加者名（20文字以内）</strong>
+                  <input
+                    value={participantName}
+                    onChange={(event) => setParticipantName(event.target.value)}
+                    placeholder="参加者の名前"
+                    maxLength={20}
+                    style={{ ...inputStyle, marginTop: 8 }}
+                  />
+
+                  <button
+                    onClick={addParticipant}
+                    disabled={participantLoading || participants.length >= 16}
+                    style={buttonStyle}
+                  >
+                    参加者を登録する
+                  </button>
+                </div>
+
+                <h3 style={{ marginTop: 24 }}>
+                  登録済み参加者（{participants.length}/16人）
+                </h3>
+
+                {participants.length === 0 ? (
+                  <p style={{ color: '#888' }}>まだ参加者はいません。</p>
+                ) : (
+                  <ol>
+                    {participants.map((participant) => (
+                      <li key={participant.id} style={{ padding: 5 }}>
+                        {participant.name}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </>
+            )}
+          </section>
+
+          <section style={{
+            background: '#f4f5f7',
+            padding: 15,
+            borderRadius: 10,
+          }}>
+            <h3 style={{ marginTop: 0 }}>管理者認証</h3>
+            <p style={{ fontSize: 14, color: '#666' }}>
+              管理者用コードを入力してください。
+            </p>
+
+            <input
+              value={adminCode}
+              onChange={(event) => setAdminCode(event.target.value)}
+              placeholder="管理者用コード"
+              autoComplete="off"
+              style={inputStyle}
+            />
+
+            <button
+              onClick={checkAdminCode}
+              disabled={adminLoading}
+              style={{
+                ...buttonStyle,
+                background: '#333',
+              }}
+            >
+              {adminLoading ? '確認中...' : '管理者コードを確認'}
+            </button>
+
+            {adminStatus && (
+              <p style={{
+                fontSize: 14,
+                color: adminAuthenticated ? '#16803c' : '#c62828',
+              }}>
+                {adminStatus}
+              </p>
+            )}
+
+            {adminAuthenticated && (
+              <p style={{ fontSize: 14 }}>
+                管理者として認証されています。管理機能は次の段階で追加します。
+              </p>
+            )}
+          </section>
+
           <button
-            onClick={loadParticipants}
-            disabled={participantLoading}
-            style={{
-              width: '100%',
-              padding: 12,
-              background: '#222',
-              color: 'white',
-              border: 0,
-              borderRadius: 8,
-              fontSize: 15,
-            }}
-          >
-            {participantLoading ? '確認中...' : 'コードを確認する'}
-          </button>
-
-          {participantStatus && (
-            <p style={{ fontSize: 14, color: '#1769aa' }}>{participantStatus}</p>
-          )}
-
-          {participants.length >= 0 && participantStatus === '認証しました。参加者を登録できます。' && (
-            <>
-              <div style={{ marginTop: 20 }}>
-                <strong>参加者名（20文字以内）</strong>
-                <input
-                  value={participantName}
-                  onChange={(event) => setParticipantName(event.target.value)}
-                  placeholder="参加者の名前"
-                  maxLength={20}
-                  style={{
-                    boxSizing: 'border-box',
-                    width: '100%',
-                    padding: 12,
-                    border: '1px solid #bbb',
-                    borderRadius: 8,
-                    fontSize: 16,
-                    marginTop: 8,
-                    marginBottom: 10,
-                  }}
-                />
-                <button
-                  onClick={addParticipant}
-                  disabled={participantLoading || participants.length >= 16}
-                  style={{
-                    width: '100%',
-                    padding: 12,
-                    background: '#1769aa',
-                    color: 'white',
-                    border: 0,
-                    borderRadius: 8,
-                    fontSize: 15,
-                    opacity: participants.length >= 16 ? 0.5 : 1,
-                  }}
-                >
-                  参加者を登録する
-                </button>
-              </div>
-
-              <h3 style={{ marginTop: 24 }}>登録済み参加者（{participants.length}/16人）</h3>
-              {participants.length === 0 ? (
-                <p style={{ color: '#888' }}>まだ参加者はいません。</p>
-              ) : (
-                <ol>
-                  {participants.map((participant) => (
-                    <li key={participant.id} style={{ padding: 5 }}>
-                      {participant.name}
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </>
-          )}
-
-          <button
-            onClick={() => setSelectedMeeting(null)}
+            onClick={closeMeeting}
             style={{
               marginTop: 18,
               width: '100%',
