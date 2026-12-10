@@ -11,6 +11,12 @@ interface Env {
 const PROJECT_ID = "dart-01-8cea6";
 const encoder = new TextEncoder();
 
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
 function base64url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) {
@@ -109,7 +115,7 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
     await crypto.subtle.sign(
       "RSASSA-PKCS1-v1_5",
       key,
-      encoder.encode(unsigned)
+      toArrayBuffer(encoder.encode(unsigned))
     )
   );
 
@@ -210,12 +216,10 @@ async function verifyFirebaseToken(token: string): Promise<string> {
   }
 
   const keySet = await keyResponse.json() as {
-    keys: JsonWebKey[];
+    keys: (JsonWebKey & { kid?: string })[];
   };
 
-  const jwk = keySet.keys.find(
-    key => (key as JsonWebKey & { kid?: string }).kid === header.kid
-  );
+  const jwk = keySet.keys.find(key => key.kid === header.kid);
 
   if (!jwk) {
     throw new Error("FIREBASE_SIGNING_KEY_NOT_FOUND");
@@ -235,8 +239,8 @@ async function verifyFirebaseToken(token: string): Promise<string> {
   const valid = await crypto.subtle.verify(
     "RSASSA-PKCS1-v1_5",
     publicKey,
-    decodeBase64url(parts[2]),
-    encoder.encode(`${parts[0]}.${parts[1]}`)
+    toArrayBuffer(decodeBase64url(parts[2])),
+    toArrayBuffer(encoder.encode(`${parts[0]}.${parts[1]}`))
   );
 
   if (!valid) {
