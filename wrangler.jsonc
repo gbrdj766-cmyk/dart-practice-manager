@@ -10,6 +10,11 @@
       "binding": "GOOGLE_SERVICE_ACCOUNT_JSON_V2",
       "store_id": "b7506187a7344006927157c493a9ce23",
       "secret_name": "dart-worker-key"
+    },
+    {
+      "binding": "DART_MASTER_KEY",
+      "store_id": "b7506187a7344006927157c493a9ce23",
+      "secret_name": "dart-master-key"
     }
   ],
   "assets": {
