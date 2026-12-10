@@ -22,6 +22,15 @@ function base64url(bytes: Uint8Array): string {
     .replace(/=+$/, "");
 }
 
+function decodeBase64url(value: string): Uint8Array {
+  const base64 = value
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+  const binary = atob(padded);
+  return Uint8Array.from(binary, c => c.charCodeAt(0));
+}
+
 function pemToBuffer(pem: string): ArrayBuffer {
   const base64 = pem
     .replace(/-----BEGIN PRIVATE KEY-----/g, "")
@@ -29,11 +38,7 @@ function pemToBuffer(pem: string): ArrayBuffer {
     .replace(/\s/g, "");
 
   const binary = atob(base64);
-  const bytes = Uint8Array.from(
-    binary,
-    c => c.charCodeAt(0)
-  );
-
+  const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
   return bytes.buffer;
 }
 
@@ -68,21 +73,17 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
 
   const header = base64url(
-    encoder.encode(
-      JSON.stringify({ alg: "RS256", typ: "JWT" })
-    )
+    encoder.encode(JSON.stringify({ alg: "RS256", typ: "JWT" }))
   );
 
   const payload = base64url(
-    encoder.encode(
-      JSON.stringify({
-        iss: account.client_email,
-        scope: "https://www.googleapis.com/auth/datastore",
-        aud: "https://oauth2.googleapis.com/token",
-        iat: now,
-        exp: now + 3600
-      })
-    )
+    encoder.encode(JSON.stringify({
+      iss: account.client_email,
+      scope: "https://www.googleapis.com/auth/datastore",
+      aud: "https://oauth2.googleapis.com/token",
+      iat: now,
+      exp: now + 3600
+    }))
   );
 
   const unsigned = `${header}.${payload}`;
@@ -112,26 +113,21 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
     )
   );
 
-  const assertion =
-    `${unsigned}.${base64url(signature)}`;
+  const assertion = `${unsigned}.${base64url(signature)}`;
 
   let response: Response;
 
   try {
-    response = await fetch(
-      "https://oauth2.googleapis.com/token",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded"
-        },
-        body: new URLSearchParams({
-          grant_type:
-            "urn:ietf:params:oauth:grant-type:jwt-bearer",
-          assertion
-        })
-      }
-    );
+    response = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion
+      })
+    });
   } catch {
     throw new Error("GOOGLE_AUTH_NETWORK_ERROR");
   }
@@ -149,6 +145,105 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   }
 
   return result.access_token;
+}
+
+async function verifyFirebaseToken(token: string): Promise<string> {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new Error("INVALID_TOKEN");
+  }
+
+  let header: {
+    alg?: string;
+    kid?: string;
+  };
+
+  let claims: {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+  };
+
+  try {
+    header = JSON.parse(
+      new TextDecoder().decode(decodeBase64url(parts[0]))
+    );
+    claims = JSON.parse(
+      new TextDecoder().decode(decodeBase64url(parts[1]))
+    );
+  } catch {
+    throw new Error("INVALID_TOKEN");
+  }
+
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("INVALID_TOKEN_HEADER");
+  }
+
+  if (
+    claims.aud !== PROJECT_ID ||
+    claims.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
+    !claims.sub ||
+    claims.sub.length > 128
+  ) {
+    throw new Error("INVALID_TOKEN_CLAIMS");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+
+  if (
+    typeof claims.exp !== "number" ||
+    typeof claims.iat !== "number" ||
+    claims.exp <= now ||
+    claims.iat > now + 300
+  ) {
+    throw new Error("TOKEN_EXPIRED_OR_INVALID");
+  }
+
+  const keyResponse = await fetch(
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+  );
+
+  if (!keyResponse.ok) {
+    throw new Error("FIREBASE_PUBLIC_KEYS_UNAVAILABLE");
+  }
+
+  const keySet = await keyResponse.json() as {
+    keys: JsonWebKey[];
+  };
+
+  const jwk = keySet.keys.find(
+    key => (key as JsonWebKey & { kid?: string }).kid === header.kid
+  );
+
+  if (!jwk) {
+    throw new Error("FIREBASE_SIGNING_KEY_NOT_FOUND");
+  }
+
+  const publicKey = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      hash: "SHA-256"
+    },
+    false,
+    ["verify"]
+  );
+
+  const valid = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    publicKey,
+    decodeBase64url(parts[2]),
+    encoder.encode(`${parts[0]}.${parts[1]}`)
+  );
+
+  if (!valid) {
+    throw new Error("INVALID_TOKEN_SIGNATURE");
+  }
+
+  return claims.sub;
 }
 
 const json = (data: unknown, status = 200) =>
@@ -172,6 +267,29 @@ export default {
       });
     }
 
+    if (url.pathname === "/api/session") {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "METHOD_NOT_ALLOWED" }, 405);
+      }
+
+      const authorization = request.headers.get("Authorization") || "";
+      const match = authorization.match(/^Bearer (.+)$/);
+
+      if (!match) {
+        return json({ ok: false, error: "AUTHENTICATION_REQUIRED" }, 401);
+      }
+
+      try {
+        const uid = await verifyFirebaseToken(match[1]);
+        return json({ ok: true, authenticated: true, uid });
+      } catch (error) {
+        return json({
+          ok: false,
+          error: error instanceof Error ? error.message : "AUTH_FAILED"
+        }, 401);
+      }
+    }
+
     if (url.pathname === "/api/health") {
       if (request.method !== "GET") {
         return json({ ok: false }, 405);
@@ -185,9 +303,7 @@ export default {
         return json({
           ok: false,
           stage: "google_authentication",
-          error: error instanceof Error
-            ? error.message
-            : "UNKNOWN_ERROR"
+          error: error instanceof Error ? error.message : "UNKNOWN_ERROR"
         }, 500);
       }
 
@@ -202,9 +318,7 @@ export default {
             },
             body: JSON.stringify({
               structuredQuery: {
-                from: [
-                  { collectionId: "_worker_healthcheck" }
-                ],
+                from: [{ collectionId: "_worker_healthcheck" }],
                 limit: 1
               }
             })
@@ -224,7 +338,6 @@ export default {
           authentication: "connected",
           firestore: "connected"
         });
-
       } catch {
         return json({
           ok: false,
@@ -235,10 +348,7 @@ export default {
     }
 
     if (url.pathname.startsWith("/api/")) {
-      return json({
-        ok: false,
-        error: "NOT_FOUND"
-      }, 404);
+      return json({ ok: false, error: "NOT_FOUND" }, 404);
     }
 
     return env.ASSETS.fetch(request);
