@@ -1,5 +1,7 @@
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { signInAnonymously, getIdToken } from 'firebase/auth';
+import { auth } from './firebase';
 
 type Meeting = {
   id: number;
@@ -11,6 +13,54 @@ export default function App() {
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [title, setTitle] = useState('');
   const [showCreate, setShowCreate] = useState(false);
+  const [authStatus, setAuthStatus] = useState('認証を確認しています...');
+  const [authError, setAuthError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+
+    async function connect() {
+      try {
+        const credential = await signInAnonymously(auth);
+        const idToken = await getIdToken(credential.user);
+
+        const response = await fetch('/api/session', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+          },
+        });
+
+        const result = await response.json() as {
+          ok?: boolean;
+          authenticated?: boolean;
+          error?: string;
+        };
+
+        if (!response.ok || !result.authenticated) {
+          throw new Error(result.error || '認証確認に失敗しました');
+        }
+
+        if (active) {
+          setAuthStatus('認証済み');
+          setAuthError('');
+        }
+      } catch (error) {
+        if (active) {
+          setAuthStatus('認証できませんでした');
+          setAuthError(
+            error instanceof Error ? error.message : '不明なエラー'
+          );
+        }
+      }
+    }
+
+    connect();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   function createMeeting() {
     const name = title.trim();
@@ -49,6 +99,22 @@ export default function App() {
           ダーツ練習会 管理アプリ
         </p>
       </header>
+
+      <section style={{
+        background: '#f4f5f7',
+        padding: 14,
+        borderRadius: 10,
+        marginBottom: 24,
+        fontSize: 14,
+      }}>
+        <strong>接続状態：</strong>
+        <span>{authStatus}</span>
+        {authError && (
+          <p style={{ color: '#c62828', marginBottom: 0 }}>
+            {authError}
+          </p>
+        )}
+      </section>
 
       <section style={{
         background: '#f4f5f7',
