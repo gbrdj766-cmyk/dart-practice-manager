@@ -3,6 +3,9 @@ interface Env {
   GOOGLE_SERVICE_ACCOUNT_JSON_V2: {
     get(): Promise<string>;
   };
+  DART_MASTER_KEY: {
+    get(): Promise<string>;
+  };
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
@@ -82,7 +85,6 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   );
 
   const assertion = `${unsigned}.${bytesToBase64Url(new Uint8Array(signature))}`;
-
   const response = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -241,6 +243,7 @@ async function getMeeting(
   );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error('MEETING_READ_FAILED');
+
   const document = await response.json() as {
     fields?: Record<string, Record<string, unknown>>;
   };
@@ -270,9 +273,7 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
       }),
     });
 
-    if (!response.ok) {
-      return json({ error: 'MEETING_LIST_FAILED' }, 500);
-    }
+    if (!response.ok) return json({ error: 'MEETING_LIST_FAILED' }, 500);
 
     const rows = await response.json() as Array<{
       document?: {
@@ -360,6 +361,7 @@ async function handleParticipants(
   if (request.method === 'GET') {
     const code = request.headers.get('X-Participant-Code') || '';
     const codeHash = await hashValue(code);
+
     if (!code || codeHash !== meeting.participantCodeHash) {
       return json({ error: 'INVALID_PARTICIPANT_CODE' }, 403);
     }
@@ -476,6 +478,134 @@ async function handleAdminCheck(
   return json({ authorized: true });
 }
 
+// マスターキーの確認
+async function verifyMasterKey(request: Request, env: Env): Promise<boolean> {
+  const supplied = request.headers.get('X-Master-Key') || '';
+  if (!supplied) return false;
+
+  const stored = await env.DART_MASTER_KEY.get();
+  if (!stored) throw new Error('MASTER_KEY_NOT_CONFIGURED');
+
+  return (await hashValue(supplied)) === (await hashValue(stored));
+}
+
+// マスター管理API
+async function handleMaster(
+  request: Request,
+  env: Env,
+  path: string
+): Promise<Response> {
+  const uid = await authenticatedUid(request);
+  if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
+
+  if (!await verifyMasterKey(request, env)) {
+    return json({ error: 'INVALID_MASTER_KEY' }, 403);
+  }
+
+  const token = await getGoogleAccessToken(env);
+
+  // 全練習会の一覧
+  if (path === '/api/master/meetings' && request.method === 'GET') {
+    const response = await firestoreRequest(token, ':runQuery', {
+      method: 'POST',
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'meetings' }],
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      return json({ error: 'MASTER_MEETING_LIST_FAILED' }, 500);
+    }
+
+    const rows = await response.json() as Array<{
+      document?: {
+        name?: string;
+        fields?: Record<string, Record<string, unknown>>;
+      };
+    }>;
+
+    const meetings = rows
+      .filter((row) => row.document)
+      .map((row) => {
+        const data = readFields(row.document!);
+        return {
+          id: documentId(row.document!),
+          title: data.title,
+          createdAt: data.createdAt,
+          ownerUid: data.ownerUid,
+        };
+      })
+      .sort((a, b) =>
+        String(b.createdAt).localeCompare(String(a.createdAt))
+      );
+
+    return json({ meetings });
+  }
+
+  // 練習会と参加者データの削除
+  const deleteMatch = path.match(/^\/api\/master\/meetings\/([^/]+)$/);
+
+  if (deleteMatch && request.method === 'DELETE') {
+    const meetingId = decodeURIComponent(deleteMatch[1]);
+    const meeting = await getMeeting(token, meetingId);
+
+    if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
+
+    // 参加者サブコレクションを先に削除
+    const participantsResponse = await firestoreRequest(
+      token,
+      `/meetings/${encodeURIComponent(meetingId)}/participants`
+    );
+
+    if (!participantsResponse.ok) {
+      return json({ error: 'PARTICIPANT_LIST_FAILED' }, 500);
+    }
+
+    const participantsResult = await participantsResponse.json() as {
+      documents?: Array<{ name?: string }>;
+    };
+
+    for (const participant of participantsResult.documents || []) {
+      const participantId = documentId(participant);
+      if (!participantId) continue;
+
+      const deleteParticipant = await firestoreRequest(
+        token,
+        `/meetings/${encodeURIComponent(meetingId)}/participants/${encodeURIComponent(participantId)}`,
+        { method: 'DELETE' }
+      );
+
+      if (!deleteParticipant.ok) {
+        return json({ error: 'PARTICIPANT_DELETE_FAILED' }, 500);
+      }
+    }
+
+    const deleteMeeting = await firestoreRequest(
+      token,
+      `/meetings/${encodeURIComponent(meetingId)}`,
+      { method: 'DELETE' }
+    );
+
+    if (!deleteMeeting.ok) {
+      return json({ error: 'MEETING_DELETE_FAILED' }, 500);
+    }
+
+    return json({
+      deleted: true,
+      meetingId,
+      deletedParticipants: (participantsResult.documents || []).length,
+    });
+  }
+
+  if (path.startsWith('/api/master/')) {
+    return json({ error: 'MASTER_ROUTE_NOT_FOUND' }, 404);
+  }
+
+  return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -493,7 +623,9 @@ export default {
             },
           }),
         });
+
         if (!response.ok) throw new Error('FIRESTORE_FAILED');
+
         return json({
           ok: true,
           authentication: 'connected',
@@ -505,6 +637,7 @@ export default {
         return json({
           bindingNames: Object.keys(env),
           secretsStoreBinding: !!env.GOOGLE_SERVICE_ACCOUNT_JSON_V2,
+          masterKeyBinding: !!env.DART_MASTER_KEY,
         });
       }
 
@@ -512,6 +645,7 @@ export default {
         if (request.method !== 'POST') {
           return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
         }
+
         const uid = await authenticatedUid(request);
         if (!uid) return json({ authenticated: false }, 401);
         return json({ authenticated: true });
@@ -521,7 +655,10 @@ export default {
         return await handleMeetings(request, env);
       }
 
-      const participantMatch = path.match(/^\/api\/meetings\/([^/]+)\/participants$/);
+      const participantMatch = path.match(
+        /^\/api\/meetings\/([^/]+)\/participants$/
+      );
+
       if (participantMatch) {
         return await handleParticipants(
           request,
@@ -530,13 +667,20 @@ export default {
         );
       }
 
-      const adminMatch = path.match(/^\/api\/meetings\/([^/]+)\/admin-check$/);
+      const adminMatch = path.match(
+        /^\/api\/meetings\/([^/]+)\/admin-check$/
+      );
+
       if (adminMatch) {
         return await handleAdminCheck(
           request,
           env,
           decodeURIComponent(adminMatch[1])
         );
+      }
+
+      if (path.startsWith('/api/master/')) {
+        return await handleMaster(request, env, path);
       }
 
       if (path.startsWith('/api/')) {
