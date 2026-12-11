@@ -10,16 +10,19 @@ type FirestoreDocument = { name?: string; fields?: Record<string, Record<string,
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
 }
+
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.length);
   copy.set(bytes);
   return copy.buffer;
 }
+
 function base64UrlToBytes(value: string): Uint8Array {
   const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
   const binary = atob(normalized + '='.repeat((4 - normalized.length % 4) % 4));
   return Uint8Array.from(binary, c => c.charCodeAt(0));
 }
+
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -30,6 +33,7 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   const raw = await env.GOOGLE_SERVICE_ACCOUNT_JSON_V2.get();
   const serviceAccount = JSON.parse(raw) as { client_email: string; private_key: string };
   const now = Math.floor(Date.now() / 1000);
+
   const header = bytesToBase64Url(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
   const claim = bytesToBase64Url(new TextEncoder().encode(JSON.stringify({
     iss: serviceAccount.client_email,
@@ -38,11 +42,13 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
     exp: now + 3600,
     iat: now,
   })));
+
   const unsigned = `${header}.${claim}`;
   const pem = serviceAccount.private_key
     .replace('-----BEGIN PRIVATE KEY-----', '')
     .replace('-----END PRIVATE KEY-----', '')
     .replace(/\s/g, '');
+
   const keyBytes = Uint8Array.from(atob(pem), c => c.charCodeAt(0));
   const key = await crypto.subtle.importKey(
     'pkcs8',
@@ -51,12 +57,15 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
     false,
     ['sign']
   );
+
   const signature = await crypto.subtle.sign(
     'RSASSA-PKCS1-v1_5',
     key,
     toArrayBuffer(new TextEncoder().encode(unsigned))
   );
+
   const assertion = `${unsigned}.${bytesToBase64Url(new Uint8Array(signature))}`;
+
   const response = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -65,6 +74,7 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
       assertion,
     }),
   });
+
   if (!response.ok) throw new Error('GOOGLE_AUTH_FAILED');
   return (await response.json() as { access_token: string }).access_token;
 }
@@ -84,7 +94,9 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
+
     const decode = (part: string) => JSON.parse(new TextDecoder().decode(base64UrlToBytes(part)));
+
     const header = decode(parts[0]) as { kid: string; alg: string };
     const payload = decode(parts[1]) as {
       sub: string;
@@ -93,7 +105,9 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       exp: number;
       iat: number;
     };
+
     const now = Date.now() / 1000;
+
     if (
       header.alg !== 'RS256' ||
       payload.aud !== PROJECT_ID ||
@@ -107,7 +121,9 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
     const keysResponse = await fetch(
       'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'
     );
+
     if (!keysResponse.ok) return null;
+
     const keys = await keysResponse.json() as { keys: Array<JsonWebKey & { kid: string }> };
     const jwk = keys.keys.find(item => item.kid === header.kid);
     if (!jwk) return null;
@@ -119,12 +135,14 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       false,
       ['verify']
     );
+
     const valid = await crypto.subtle.verify(
       'RSASSA-PKCS1-v1_5',
       publicKey,
       toArrayBuffer(base64UrlToBytes(parts[2])),
       toArrayBuffer(new TextEncoder().encode(`${parts[0]}.${parts[1]}`))
     );
+
     return valid ? { uid: payload.sub } : null;
   } catch {
     return null;
@@ -151,6 +169,7 @@ function makeCode(length: number): string {
 
 function fields(data: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = {};
+
   for (const [key, value] of Object.entries(data)) {
     if (typeof value === 'string') {
       result[key] = { stringValue: value };
@@ -162,11 +181,13 @@ function fields(data: Record<string, unknown>): Record<string, unknown> {
       result[key] = { booleanValue: value };
     }
   }
+
   return result;
 }
 
 function readFields(document: FirestoreDocument): Record<string, unknown> {
   const result: Record<string, unknown> = {};
+
   for (const [key, value] of Object.entries(document.fields || {})) {
     result[key] =
       value.stringValue ??
@@ -175,6 +196,7 @@ function readFields(document: FirestoreDocument): Record<string, unknown> {
       value.booleanValue ??
       null;
   }
+
   return result;
 }
 
@@ -184,20 +206,25 @@ function documentId(document: { name?: string }): string {
 
 async function getMeeting(token: string, meetingId: string): Promise<Record<string, unknown> | null> {
   const response = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}`);
+
   if (response.status === 404) return null;
   if (!response.ok) throw new Error('MEETING_READ_FAILED');
+
   return readFields(await response.json() as FirestoreDocument);
 }
 
 async function listCollection(token: string, path: string): Promise<FirestoreDocument[]> {
   const response = await firestoreRequest(token, path);
+
   if (!response.ok) throw new Error('COLLECTION_LIST_FAILED');
+
   return ((await response.json()) as { documents?: FirestoreDocument[] }).documents || [];
 }
 
 async function handleMeetings(request: Request, env: Env): Promise<Response> {
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
+
   const token = await getGoogleAccessToken(env);
 
   if (request.method === 'GET') {
@@ -216,13 +243,20 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
         },
       }),
     });
+
     if (!response.ok) return json({ error: 'MEETING_LIST_FAILED' }, 500);
 
     const rows = await response.json() as Array<{ document?: FirestoreDocument }>;
+
     const meetings = rows.filter(row => row.document).map(row => {
       const doc = row.document!;
       const data = readFields(doc);
-      return { id: documentId(doc), title: data.title, createdAt: data.createdAt };
+
+      return {
+        id: documentId(doc),
+        title: data.title,
+        createdAt: data.createdAt,
+      };
     }).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 
     return json({ meetings });
@@ -231,6 +265,7 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
   if (request.method === 'POST') {
     const body = await request.json() as { title?: string };
     const title = body.title?.trim();
+
     if (!title || title.length > 80) return json({ error: 'INVALID_TITLE' }, 400);
 
     const id = crypto.randomUUID();
@@ -254,6 +289,7 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
         }),
       }
     );
+
     if (!response.ok) return json({ error: 'MEETING_CREATE_FAILED' }, 500);
 
     return json({
@@ -272,9 +308,11 @@ async function handleParticipants(request: Request, env: Env, meetingId: string)
 
   const token = await getGoogleAccessToken(env);
   const meeting = await getMeeting(token, meetingId);
+
   if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
 
   const code = request.headers.get('X-Participant-Code') || '';
+
   if (!code || await hashValue(code) !== meeting.participantCodeHash) {
     return json({ error: 'INVALID_PARTICIPANT_CODE' }, 403);
   }
@@ -283,8 +321,11 @@ async function handleParticipants(request: Request, env: Env, meetingId: string)
 
   if (request.method === 'GET') {
     const response = await firestoreRequest(token, path);
+
     if (!response.ok) return json({ error: 'PARTICIPANT_LIST_FAILED' }, 500);
+
     const result = await response.json() as { documents?: FirestoreDocument[] };
+
     return json({
       participants: (result.documents || []).map(doc => ({
         id: documentId(doc),
@@ -296,15 +337,19 @@ async function handleParticipants(request: Request, env: Env, meetingId: string)
   if (request.method === 'POST') {
     const body = await request.json() as { name?: string };
     const name = body.name?.trim();
+
     if (!name || name.length > 20) return json({ error: 'INVALID_PARTICIPANT_NAME' }, 400);
 
     const existing = await listCollection(token, path);
+
     if (existing.length >= 16) return json({ error: 'PARTICIPANT_LIMIT_REACHED' }, 400);
+
     if (existing.some(doc => String(readFields(doc).name).toLowerCase() === name.toLowerCase())) {
       return json({ error: 'DUPLICATE_PARTICIPANT' }, 409);
     }
 
     const id = crypto.randomUUID();
+
     const response = await firestoreRequest(
       token,
       `${path}?documentId=${encodeURIComponent(id)}`,
@@ -315,7 +360,9 @@ async function handleParticipants(request: Request, env: Env, meetingId: string)
         }),
       }
     );
+
     if (!response.ok) return json({ error: 'PARTICIPANT_SAVE_FAILED' }, 500);
+
     return json({ participant: { id, name } }, 201);
   }
 
@@ -330,9 +377,11 @@ async function handleAdminCheck(request: Request, env: Env, meetingId: string): 
 
   const token = await getGoogleAccessToken(env);
   const meeting = await getMeeting(token, meetingId);
+
   if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
 
   const body = await request.json() as { adminCode?: string };
+
   if (!body.adminCode || await hashValue(body.adminCode) !== meeting.adminCodeHash) {
     return json({ error: 'INVALID_ADMIN_CODE' }, 403);
   }
@@ -348,9 +397,11 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
 
   const token = await getGoogleAccessToken(env);
   const meeting = await getMeeting(token, meetingId);
+
   if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
 
   const adminCode = request.headers.get('X-Admin-Code') || '';
+
   if (!adminCode || await hashValue(adminCode) !== meeting.adminCodeHash) {
     return json({ error: 'INVALID_ADMIN_CODE' }, 403);
   }
@@ -359,13 +410,18 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
 
   if (request.method === 'GET') {
     const response = await firestoreRequest(token, path);
+
     if (!response.ok) return json({ error: 'MATCH_LIST_FAILED' }, 500);
 
     const result = await response.json() as { documents?: FirestoreDocument[] };
-    const matches = (result.documents || []).map(doc => ({
-      id: documentId(doc),
-      ...readFields(doc),
-    })).sort((a, b) =>
+
+    const matches: Array<Record<string, unknown> & { id: string }> =
+      (result.documents || []).map(doc => ({
+        id: documentId(doc),
+        ...readFields(doc),
+      }));
+
+    matches.sort((a, b) =>
       String(b.updatedAt || b.createdAt || '').localeCompare(
         String(a.updatedAt || a.createdAt || '')
       )
@@ -390,10 +446,13 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
 
     const aId = body.playerAId || '';
     const bId = body.playerBId || '';
+
     if (!aId || !bId || aId === bId) return json({ error: 'INVALID_PLAYERS' }, 400);
+
     if (!Array.isArray(body.legs) || body.legs.length !== 3) {
       return json({ error: 'THREE_LEGS_REQUIRED' }, 400);
     }
+
     if (body.boardNumber != null &&
       (!Number.isInteger(body.boardNumber) || body.boardNumber < 1 || body.boardNumber > 5)) {
       return json({ error: 'INVALID_BOARD_NUMBER' }, 400);
@@ -403,24 +462,32 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
       token,
       `/meetings/${encodeURIComponent(meetingId)}/participants`
     );
-    const participants = participantDocs.map(doc => ({
-      id: documentId(doc),
-      ...readFields(doc),
-    }));
+
+    const participants: Array<Record<string, unknown> & { id: string }> =
+      participantDocs.map(doc => ({
+        id: documentId(doc),
+        ...readFields(doc),
+      }));
+
     const playerA = participants.find(p => p.id === aId);
     const playerB = participants.find(p => p.id === bId);
+
     if (!playerA || !playerB) return json({ error: 'PLAYER_NOT_FOUND' }, 400);
 
     let aWins = 0;
     let bWins = 0;
 
     const legs = body.legs.map(leg => {
-      if (!leg || !MATCH_GAMES.has(String(leg.gameType))) throw new Error('INVALID_GAME_TYPE');
+      if (!leg || !MATCH_GAMES.has(String(leg.gameType))) {
+        throw new Error('INVALID_GAME_TYPE');
+      }
 
       const winnerId = leg.winnerId || '';
+
       if (winnerId && winnerId !== aId && winnerId !== bId) {
         throw new Error('INVALID_LEG_WINNER');
       }
+
       if (winnerId === aId) aWins++;
       if (winnerId === bId) bWins++;
 
@@ -440,6 +507,7 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
 
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
+
     const data: Record<string, unknown> = {
       playerAId: aId,
       playerAName: String(playerA.name),
@@ -459,6 +527,7 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
       const n = index + 1;
       data[`leg${n}Game`] = leg.gameType;
       data[`leg${n}WinnerId`] = leg.winnerId;
+
       if (leg.aStat != null) data[`leg${n}AStat`] = leg.aStat;
       if (leg.bStat != null) data[`leg${n}BStat`] = leg.bStat;
     });
@@ -471,6 +540,7 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
         body: JSON.stringify({ fields: fields(data) }),
       }
     );
+
     if (!saved.ok) return json({ error: 'MATCH_SAVE_FAILED' }, 500);
 
     return json({ match: { id, ...data } }, 201);
@@ -481,16 +551,23 @@ async function handleMatches(request: Request, env: Env, meetingId: string): Pro
 
 async function verifyMasterKey(request: Request, env: Env): Promise<boolean> {
   const supplied = request.headers.get('X-Master-Key') || '';
+
   if (!supplied) return false;
+
   const stored = await env.DART_MASTER_KEY.get();
+
   if (!stored) throw new Error('MASTER_KEY_NOT_CONFIGURED');
+
   return (await hashValue(supplied)) === (await hashValue(stored));
 }
 
 async function handleMaster(request: Request, env: Env, path: string): Promise<Response> {
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
-  if (!await verifyMasterKey(request, env)) return json({ error: 'INVALID_MASTER_KEY' }, 403);
+
+  if (!await verifyMasterKey(request, env)) {
+    return json({ error: 'INVALID_MASTER_KEY' }, 403);
+  }
 
   const token = await getGoogleAccessToken(env);
 
@@ -501,12 +578,15 @@ async function handleMaster(request: Request, env: Env, path: string): Promise<R
         structuredQuery: { from: [{ collectionId: 'meetings' }] },
       }),
     });
+
     if (!response.ok) return json({ error: 'MASTER_MEETING_LIST_FAILED' }, 500);
 
     const rows = await response.json() as Array<{ document?: FirestoreDocument }>;
+
     const meetings = rows.filter(row => row.document).map(row => {
       const doc = row.document!;
       const data = readFields(doc);
+
       return {
         id: documentId(doc),
         title: data.title,
@@ -519,9 +599,11 @@ async function handleMaster(request: Request, env: Env, path: string): Promise<R
   }
 
   const match = path.match(/^\/api\/master\/meetings\/([^/]+)$/);
+
   if (match && request.method === 'DELETE') {
     const meetingId = decodeURIComponent(match[1]);
     const meeting = await getMeeting(token, meetingId);
+
     if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
 
     let deletedMatches = 0;
@@ -545,6 +627,7 @@ async function handleMaster(request: Request, env: Env, path: string): Promise<R
           `/meetings/${encodeURIComponent(meetingId)}/${collection}/${encodeURIComponent(id)}`,
           { method: 'DELETE' }
         );
+
         if (!response.ok) {
           return json({
             error: label === 'matches' ? 'MATCH_DELETE_FAILED' : 'PARTICIPANT_DELETE_FAILED',
@@ -561,12 +644,14 @@ async function handleMaster(request: Request, env: Env, path: string): Promise<R
       `/meetings/${encodeURIComponent(meetingId)}`,
       { method: 'DELETE' }
     );
+
     if (!deleted.ok) return json({ error: 'MEETING_DELETE_FAILED' }, 500);
 
     return json({ deleted: true, meetingId, deletedParticipants, deletedMatches });
   }
 
   if (path.startsWith('/api/master/')) return json({ error: 'MASTER_ROUTE_NOT_FOUND' }, 404);
+
   return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
 }
 
@@ -578,6 +663,7 @@ export default {
     try {
       if (path === '/api/health') {
         const token = await getGoogleAccessToken(env);
+
         const response = await firestoreRequest(token, ':runQuery', {
           method: 'POST',
           body: JSON.stringify({
@@ -587,7 +673,9 @@ export default {
             },
           }),
         });
+
         if (!response.ok) throw new Error('FIRESTORE_FAILED');
+
         return json({ ok: true, authentication: 'connected', firestore: 'connected' });
       }
 
@@ -601,29 +689,40 @@ export default {
 
       if (path === '/api/session') {
         if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+
         const uid = await authenticatedUid(request);
+
         if (!uid) return json({ authenticated: false }, 401);
+
         return json({ authenticated: true });
       }
 
-      if (path === '/api/meetings') return await handleMeetings(request, env);
+      if (path === '/api/meetings') {
+        return await handleMeetings(request, env);
+      }
 
       const participantsMatch = path.match(/^\/api\/meetings\/([^/]+)\/participants$/);
+
       if (participantsMatch) {
         return await handleParticipants(request, env, decodeURIComponent(participantsMatch[1]));
       }
 
       const adminMatch = path.match(/^\/api\/meetings\/([^/]+)\/admin-check$/);
+
       if (adminMatch) {
         return await handleAdminCheck(request, env, decodeURIComponent(adminMatch[1]));
       }
 
       const matchesMatch = path.match(/^\/api\/meetings\/([^/]+)\/matches$/);
+
       if (matchesMatch) {
         return await handleMatches(request, env, decodeURIComponent(matchesMatch[1]));
       }
 
-      if (path.startsWith('/api/master/')) return await handleMaster(request, env, path);
+      if (path.startsWith('/api/master/')) {
+        return await handleMaster(request, env, path);
+      }
+
       if (path.startsWith('/api/')) return json({ error: 'NOT_FOUND' }, 404);
 
       return env.ASSETS.fetch(request);
