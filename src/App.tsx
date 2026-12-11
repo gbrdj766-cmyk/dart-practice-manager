@@ -912,7 +912,6 @@ export default function App() {
             const loadedParticipants = await fetchParticipants(
               selectedMeeting!,
               idToken,
-
               'admin',
               savedAdmin
             );
@@ -997,14 +996,14 @@ export default function App() {
       played++;
 
       const won = isA
-        ? match.aLegWins > match.bLegWins
-        : match.bLegWins > match.aLegWins;
+        ? Number(match.aLegWins) > Number(match.bLegWins)
+        : Number(match.bLegWins) > Number(match.aLegWins);
 
       if (won) wins++;
       else losses++;
 
-      legsWon += isA ? match.aLegWins : match.bLegWins;
-      legsLost += isA ? match.bLegWins : match.aLegWins;
+      legsWon += Number(isA ? match.aLegWins : match.bLegWins) || 0;
+      legsLost += Number(isA ? match.bLegWins : match.aLegWins) || 0;
 
       for (let i = 1; i <= 3; i++) {
         const game = String(match[`leg${i}Game`] || '');
@@ -1073,8 +1072,8 @@ export default function App() {
           played++;
 
           const won = isA
-            ? match.aLegWins > match.bLegWins
-            : match.bLegWins > match.aLegWins;
+            ? Number(match.aLegWins) > Number(match.bLegWins)
+            : Number(match.bLegWins) > Number(match.aLegWins);
 
           if (won) wins++;
           else losses++;
@@ -1713,7 +1712,7 @@ export default function App() {
                           fontSize: 13,
                         }}>
                           {number === 3 &&
-                          match.aLegWins + match.bLegWins === 2 &&
+                          Number(match.aLegWins) + Number(match.bLegWins) === 2 &&
                           !match[`leg3WinnerId`]
                             ? '第3レッグ：実施なし'
                             : <>
