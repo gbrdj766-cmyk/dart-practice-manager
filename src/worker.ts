@@ -6,6 +6,7 @@ interface Env {
 }
 
 const PROJECT_ID = 'dart-01-8cea6';
+
 type FirestoreDocument = {
   name?: string;
   fields?: Record<string, Record<string, unknown>>;
@@ -294,18 +295,12 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
   const token = await getGoogleAccessToken(env);
 
   if (request.method === 'GET') {
+    // 作成者で絞り込まず、すべての練習会を一覧に表示する
     const response = await firestoreRequest(token, ':runQuery', {
       method: 'POST',
       body: JSON.stringify({
         structuredQuery: {
           from: [{ collectionId: 'meetings' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'ownerUid' },
-              op: 'EQUAL',
-              value: { stringValue: uid },
-            },
-          },
         },
       }),
     });
