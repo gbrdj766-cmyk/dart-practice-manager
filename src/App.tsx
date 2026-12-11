@@ -540,7 +540,7 @@ export default function App() {
       if (!response.ok || !result.authorized) {
         throw new Error(
           result.error === 'INVALID_ADMIN_CODE'
-            ? '管理用コードが違います。'
+            ? '管理者コードが違います。'
             : result.error || '管理者認証に失敗しました'
         );
       }
@@ -619,8 +619,17 @@ export default function App() {
       return;
     }
 
-    if (legs.some(leg => !leg.winnerId)) {
-      setMatchStatus('3レッグすべての勝者を選択してください。');
+    const firstTwoSameWinner =
+      Boolean(legs[0]?.winnerId) &&
+      legs[0].winnerId === legs[1]?.winnerId;
+
+    if (!legs[0]?.winnerId || !legs[1]?.winnerId) {
+      setMatchStatus('第1・第2レッグの勝者を選択してください。');
+      return;
+    }
+
+    if (!firstTwoSameWinner && !legs[2]?.winnerId) {
+      setMatchStatus('1勝1敗のため、第3レッグの勝者を選択してください。');
       return;
     }
 
@@ -642,13 +651,22 @@ export default function App() {
             playerBId,
             boardNumber: boardNumber ? Number(boardNumber) : null,
             handicap,
-            legs: legs.map(leg => ({
+            legs: legs.map((leg, index) => ({
               gameType: leg.gameType,
-              winnerId: leg.winnerId,
+              winnerId:
+                index === 2 && firstTwoSameWinner ? '' : leg.winnerId,
               playerAStat:
-                leg.playerAStat === '' ? null : Number(leg.playerAStat),
+                index === 2 && firstTwoSameWinner
+                  ? null
+                  : leg.playerAStat === ''
+                    ? null
+                    : Number(leg.playerAStat),
               playerBStat:
-                leg.playerBStat === '' ? null : Number(leg.playerBStat),
+                index === 2 && firstTwoSameWinner
+                  ? null
+                  : leg.playerBStat === ''
+                    ? null
+                    : Number(leg.playerBStat),
             })),
           }),
         }
@@ -894,6 +912,7 @@ export default function App() {
             const loadedParticipants = await fetchParticipants(
               selectedMeeting!,
               idToken,
+
               'admin',
               savedAdmin
             );
@@ -1435,7 +1454,7 @@ export default function App() {
               }}>
                 <h3 style={{ marginTop: 0 }}>試合記録</h3>
                 <p style={{ color: '#666', fontSize: 13 }}>
-                  3レッグ分の結果を入力して保存します。未入力のスタッツは集計対象外です。
+                  2勝先取の3レッグ制です。2連勝した場合、第3レッグは行いません。未入力のスタッツは集計対象外です。
                 </p>
 
                 {participants.length < 2 ? (
@@ -1513,7 +1532,11 @@ export default function App() {
                     </label>
 
                     {legs.map((leg, index) => (
-                      <div key={index} style={{
+                      index === 2 &&
+                      Boolean(legs[0]?.winnerId) &&
+                      legs[0].winnerId === legs[1]?.winnerId
+                        ? null
+                        : <div key={index} style={{
                         border: '1px solid #ddd',
                         borderRadius: 8,
                         padding: 12,
@@ -1689,13 +1712,19 @@ export default function App() {
                           margin: '4px 0',
                           fontSize: 13,
                         }}>
-                          第{number}レッグ：
-                          {String(match[`leg${number}Game`] || '')} ／
-                          {match[`leg${number}WinnerId`] === match.playerAId
-                            ? match.playerAName
-                            : match[`leg${number}WinnerId`] === match.playerBId
-                              ? match.playerBName
-                              : '勝者未設定'}
+                          {number === 3 &&
+                          match.aLegWins + match.bLegWins === 2 &&
+                          !match[`leg3WinnerId`]
+                            ? '第3レッグ：実施なし'
+                            : <>
+                                第{number}レッグ：
+                                {String(match[`leg${number}Game`] || '')} ／
+                                {match[`leg${number}WinnerId`] === match.playerAId
+                                  ? match.playerAName
+                                  : match[`leg${number}WinnerId`] === match.playerBId
+                                    ? match.playerBName
+                                    : '勝者未設定'}
+                              </>}
                         </p>
                       ))}
                     </article>
