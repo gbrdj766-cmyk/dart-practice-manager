@@ -21,6 +21,29 @@ type CreatedAccess = {
   adminCode: string;
 };
 
+type Leg = {
+  gameType: string;
+  winnerId: string;
+  playerAStat: string;
+  playerBStat: string;
+};
+
+type Match = {
+  id: string;
+  playerAId: string;
+  playerAName: string;
+  playerBId: string;
+  playerBName: string;
+  handicap?: boolean;
+  boardNumber?: number;
+  completed: boolean;
+  aLegWins: number;
+  bLegWins: number;
+  createdAt: string;
+  updatedAt: string;
+  [key: string]: unknown;
+};
+
 const inputStyle = {
   boxSizing: 'border-box' as const,
   width: '100%',
@@ -40,6 +63,22 @@ const buttonStyle = {
   background: '#1769aa',
   color: 'white',
 };
+
+const games = ['501', '701', 'Cricket', 'Count Up'];
+
+function newLeg(): Leg {
+  return {
+    gameType: '501',
+    winnerId: '',
+    playerAStat: '',
+    playerBStat: '',
+  };
+}
+
+function average(values: number[]): string {
+  if (!values.length) return '—';
+  return (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(2);
+}
 
 export default function App() {
   const [meetings, setMeetings] = useState<Meeting[]>([]);
@@ -70,6 +109,17 @@ export default function App() {
   const [masterAuthenticated, setMasterAuthenticated] = useState(false);
   const [masterLoading, setMasterLoading] = useState(false);
   const [deletingMeetingId, setDeletingMeetingId] = useState('');
+
+  const [playerAId, setPlayerAId] = useState('');
+  const [playerBId, setPlayerBId] = useState('');
+  const [boardNumber, setBoardNumber] = useState('');
+  const [handicap, setHandicap] = useState(false);
+  const [legs, setLegs] = useState<Leg[]>([newLeg(), newLeg(), newLeg()]);
+  const [matchStatus, setMatchStatus] = useState('');
+  const [matchSaving, setMatchSaving] = useState(false);
+  const [matches, setMatches] = useState<Match[]>([]);
+  const [matchesLoading, setMatchesLoading] = useState(false);
+  const [matchesStatus, setMatchesStatus] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -164,9 +214,9 @@ export default function App() {
         throw new Error(result.error || '練習会を作成できませんでした');
       }
 
-      setMeetings((current) => [
+      setMeetings(current => [
         result.meeting!,
-        ...current.filter((meeting) => meeting.id !== result.meeting!.id),
+        ...current.filter(meeting => meeting.id !== result.meeting!.id),
       ]);
 
       setCreatedAccess({
@@ -273,7 +323,7 @@ export default function App() {
         throw new Error(result.error || '参加者を登録できませんでした');
       }
 
-      setParticipants((current) => [...current, result.participant!]);
+      setParticipants(current => [...current, result.participant!]);
       setParticipantName('');
       setParticipantStatus('参加者を登録しました。');
     } catch (error) {
@@ -321,12 +371,118 @@ export default function App() {
 
       setAdminAuthenticated(true);
       setAdminStatus('管理者認証に成功しました。');
+      await loadMatches(adminCode.trim().toUpperCase());
     } catch (error) {
       setAdminAuthenticated(false);
       setAdminStatus(error instanceof Error ? error.message : 'エラーが発生しました');
     } finally {
       setAdminLoading(false);
     }
+  }
+
+  async function loadMatches(code = adminCode.trim().toUpperCase()) {
+    if (!selectedMeeting || !idToken || !code) return;
+
+    setMatchesLoading(true);
+    setMatchesStatus('');
+
+    try {
+      const response = await fetch(
+        `/api/meetings/${encodeURIComponent(selectedMeeting.id)}/matches`,
+        {
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'X-Admin-Code': code,
+          },
+        }
+      );
+
+      const result = await response.json() as {
+        matches?: Match[];
+        error?: string;
+      };
+
+      if (!response.ok) {
+        throw new Error(result.error || '試合履歴を取得できませんでした');
+      }
+
+      setMatches(result.matches || []);
+      setMatchesStatus('');
+    } catch (error) {
+      setMatchesStatus(error instanceof Error ? error.message : '試合履歴の取得に失敗しました');
+    } finally {
+      setMatchesLoading(false);
+    }
+  }
+
+  async function saveMatch() {
+    if (!selectedMeeting || !idToken || !adminCode.trim()) return;
+
+    if (!playerAId || !playerBId || playerAId === playerBId) {
+      setMatchStatus('対戦する2人を選択してください。');
+      return;
+    }
+
+    if (legs.some(leg => !leg.winnerId)) {
+      setMatchStatus('3レッグすべての勝者を選択してください。');
+      return;
+    }
+
+    setMatchSaving(true);
+    setMatchStatus('');
+
+    try {
+      const response = await fetch(
+        `/api/meetings/${encodeURIComponent(selectedMeeting.id)}/matches`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+            'X-Admin-Code': adminCode.trim().toUpperCase(),
+          },
+          body: JSON.stringify({
+            playerAId,
+            playerBId,
+            boardNumber: boardNumber ? Number(boardNumber) : null,
+            handicap,
+            legs: legs.map(leg => ({
+              gameType: leg.gameType,
+              winnerId: leg.winnerId,
+              playerAStat: leg.playerAStat === '' ? null : Number(leg.playerAStat),
+              playerBStat: leg.playerBStat === '' ? null : Number(leg.playerBStat),
+            })),
+          }),
+        }
+      );
+
+      const result = await response.json() as {
+        match?: Match;
+        error?: string;
+      };
+
+      if (!response.ok || !result.match) {
+        throw new Error(result.error || '試合を保存できませんでした');
+      }
+
+      setMatchStatus('試合を保存しました。');
+      setPlayerAId('');
+      setPlayerBId('');
+      setBoardNumber('');
+      setHandicap(false);
+      setLegs([newLeg(), newLeg(), newLeg()]);
+      await loadMatches();
+    } catch (error) {
+      setMatchStatus(error instanceof Error ? error.message : '試合の保存に失敗しました');
+    } finally {
+      setMatchSaving(false);
+    }
+  }
+
+  function updateLeg(index: number, key: keyof Leg, value: string) {
+    setLegs(current => current.map((leg, i) =>
+      i === index ? { ...leg, [key]: value } : leg
+    ));
   }
 
   async function loadMasterMeetings() {
@@ -379,7 +535,7 @@ export default function App() {
     if (!idToken || !masterKey) return;
 
     const confirmed = window.confirm(
-      `「${meeting.title}」を削除します。\n参加者データも削除されます。この操作は取り消せません。`
+      `「${meeting.title}」を削除します。\n参加者・試合データも削除されます。この操作は取り消せません。`
     );
 
     if (!confirmed) return;
@@ -408,12 +564,8 @@ export default function App() {
         throw new Error(result.error || '練習会を削除できませんでした');
       }
 
-      setMasterMeetings((current) =>
-        current.filter((item) => item.id !== meeting.id)
-      );
-      setMeetings((current) =>
-        current.filter((item) => item.id !== meeting.id)
-      );
+      setMasterMeetings(current => current.filter(item => item.id !== meeting.id));
+      setMeetings(current => current.filter(item => item.id !== meeting.id));
 
       if (selectedMeeting?.id === meeting.id) {
         setSelectedMeeting(null);
@@ -437,6 +589,14 @@ export default function App() {
     setAdminCode('');
     setAdminStatus('');
     setAdminAuthenticated(false);
+    setMatches([]);
+    setMatchesStatus('');
+    setMatchStatus('');
+    setPlayerAId('');
+    setPlayerBId('');
+    setBoardNumber('');
+    setHandicap(false);
+    setLegs([newLeg(), newLeg(), newLeg()]);
   }
 
   function closeMeeting() {
@@ -444,6 +604,87 @@ export default function App() {
     setParticipantAuthenticated(false);
     setAdminAuthenticated(false);
   }
+
+  const completedMatches = matches.filter(match => match.completed);
+
+  const playerStats = participants.map(player => {
+    let played = 0;
+    let wins = 0;
+    let losses = 0;
+    let legsWon = 0;
+    let legsLost = 0;
+    const oneZeroOne: number[] = [];
+    const cricket: number[] = [];
+
+    completedMatches.forEach(match => {
+      const isA = match.playerAId === player.id;
+      const isB = match.playerBId === player.id;
+      if (!isA && !isB) return;
+
+      played++;
+      const won = isA ? match.aLegWins > match.bLegWins : match.bLegWins > match.aLegWins;
+      if (won) wins++;
+      else losses++;
+
+      legsWon += isA ? match.aLegWins : match.bLegWins;
+      legsLost += isA ? match.bLegWins : match.aLegWins;
+
+      for (let i = 1; i <= 3; i++) {
+        const game = String(match[`leg${i}Game`] || '');
+        const statKey = isA ? `leg${i}AStat` : `leg${i}BStat`;
+        const stat = Number(match[statKey]);
+
+        if (match[statKey] !== undefined && match[statKey] !== null && Number.isFinite(stat)) {
+          if (game === '501' || game === '701') oneZeroOne.push(stat);
+          if (game === 'Cricket') cricket.push(stat);
+        }
+      }
+    });
+
+    const legTotal = legsWon + legsLost;
+
+    return {
+      id: player.id,
+      name: player.name,
+      played,
+      wins,
+      losses,
+      legsWon,
+      legsLost,
+      legRate: legTotal ? legsWon / legTotal * 100 : 0,
+      winRate: played ? wins / played * 100 : 0,
+      oneZeroOne,
+      cricket,
+    };
+  }).sort((a, b) => b.legRate - a.legRate || b.wins - a.wins);
+
+  const opponentStats = (playerId: string) => {
+    return participants
+      .filter(opponent => opponent.id !== playerId)
+      .map(opponent => {
+        let played = 0;
+        let wins = 0;
+        let losses = 0;
+
+        completedMatches.forEach(match => {
+          const isA = match.playerAId === playerId && match.playerBId === opponent.id;
+          const isB = match.playerBId === playerId && match.playerAId === opponent.id;
+
+          if (!isA && !isB) return;
+
+          played++;
+          const won = isA
+            ? match.aLegWins > match.bLegWins
+            : match.bLegWins > match.aLegWins;
+
+          if (won) wins++;
+          else losses++;
+        });
+
+        return { ...opponent, played, wins, losses };
+      })
+      .filter(item => item.played > 0);
+  };
 
   return (
     <main style={{
@@ -471,9 +712,7 @@ export default function App() {
       }}>
         <strong>接続状態：</strong>
         <span>{authStatus}</span>
-        {authError && (
-          <p style={{ color: '#c62828', marginBottom: 0 }}>{authError}</p>
-        )}
+        {authError && <p style={{ color: '#c62828', marginBottom: 0 }}>{authError}</p>}
       </section>
 
       {createdAccess && (
@@ -540,7 +779,7 @@ export default function App() {
             <label style={{ display: 'block', marginBottom: 8 }}>練習会名</label>
             <input
               value={title}
-              onChange={(event) => setTitle(event.target.value)}
+              onChange={event => setTitle(event.target.value)}
               placeholder="例：12月ダーツ練習会"
               style={inputStyle}
             />
@@ -564,7 +803,7 @@ export default function App() {
             まだ練習会はありません。
           </p>
         ) : (
-          meetings.map((meeting) => (
+          meetings.map(meeting => (
             <article key={meeting.id} style={{
               border: '1px solid #ddd',
               borderRadius: 10,
@@ -596,7 +835,7 @@ export default function App() {
         <input
           type="password"
           value={masterKey}
-          onChange={(event) => setMasterKey(event.target.value)}
+          onChange={event => setMasterKey(event.target.value)}
           placeholder="マスターキー"
           autoComplete="off"
           style={inputStyle}
@@ -624,7 +863,7 @@ export default function App() {
             {masterMeetings.length === 0 ? (
               <p style={{ color: '#888' }}>練習会はありません。</p>
             ) : (
-              masterMeetings.map((meeting) => (
+              masterMeetings.map(meeting => (
                 <article key={meeting.id} style={{
                   border: '1px solid #ddd',
                   borderRadius: 8,
@@ -676,7 +915,7 @@ export default function App() {
             </p>
             <input
               value={participantCode}
-              onChange={(event) => setParticipantCode(event.target.value)}
+              onChange={event => setParticipantCode(event.target.value)}
               placeholder="参加者用コード"
               autoComplete="off"
               style={inputStyle}
@@ -690,9 +929,7 @@ export default function App() {
             </button>
 
             {participantStatus && (
-              <p style={{ fontSize: 14, color: '#1769aa' }}>
-                {participantStatus}
-              </p>
+              <p style={{ fontSize: 14, color: '#1769aa' }}>{participantStatus}</p>
             )}
 
             {participantAuthenticated && (
@@ -701,7 +938,7 @@ export default function App() {
                   <strong>参加者名（20文字以内）</strong>
                   <input
                     value={participantName}
-                    onChange={(event) => setParticipantName(event.target.value)}
+                    onChange={event => setParticipantName(event.target.value)}
                     placeholder="参加者の名前"
                     maxLength={20}
                     style={{ ...inputStyle, marginTop: 8 }}
@@ -722,7 +959,7 @@ export default function App() {
                   <p style={{ color: '#888' }}>まだ参加者はいません。</p>
                 ) : (
                   <ol>
-                    {participants.map((participant) => (
+                    {participants.map(participant => (
                       <li key={participant.id} style={{ padding: 5 }}>
                         {participant.name}
                       </li>
@@ -737,6 +974,7 @@ export default function App() {
             background: '#f4f5f7',
             padding: 15,
             borderRadius: 10,
+            marginBottom: 20,
           }}>
             <h3 style={{ marginTop: 0 }}>管理者認証</h3>
             <p style={{ fontSize: 14, color: '#666' }}>
@@ -744,7 +982,7 @@ export default function App() {
             </p>
             <input
               value={adminCode}
-              onChange={(event) => setAdminCode(event.target.value)}
+              onChange={event => setAdminCode(event.target.value)}
               placeholder="管理者用コード"
               autoComplete="off"
               style={inputStyle}
@@ -765,13 +1003,294 @@ export default function App() {
                 {adminStatus}
               </p>
             )}
-
-            {adminAuthenticated && (
-              <p style={{ fontSize: 14 }}>
-                管理者として認証されています。管理機能は次の段階で追加します。
-              </p>
-            )}
           </section>
+
+          {adminAuthenticated && (
+            <>
+              <section style={{
+                border: '1px solid #bbb',
+                padding: 15,
+                borderRadius: 10,
+                marginBottom: 20,
+              }}>
+                <h3 style={{ marginTop: 0 }}>試合記録</h3>
+                <p style={{ color: '#666', fontSize: 13 }}>
+                  3レッグ分の結果を入力して保存します。未入力のスタッツは集計対象外です。
+                </p>
+
+                {participants.length < 2 ? (
+                  <p style={{ color: '#b3261e' }}>
+                    試合を登録するには、参加者を2人以上登録してください。
+                  </p>
+                ) : (
+                  <>
+                    <label>プレイヤーA</label>
+                    <select
+                      value={playerAId}
+                      onChange={event => {
+                        setPlayerAId(event.target.value);
+                        if (event.target.value === playerBId) setPlayerBId('');
+                      }}
+                      style={inputStyle}
+                    >
+                      <option value="">選択してください</option>
+                      {participants.map(player => (
+                        <option key={player.id} value={player.id}>{player.name}</option>
+                      ))}
+                    </select>
+
+                    <label>プレイヤーB</label>
+                    <select
+                      value={playerBId}
+                      onChange={event => {
+                        setPlayerBId(event.target.value);
+                        if (event.target.value === playerAId) setPlayerAId('');
+                      }}
+                      style={inputStyle}
+                    >
+                      <option value="">選択してください</option>
+                      {participants.filter(player => player.id !== playerAId).map(player => (
+                        <option key={player.id} value={player.id}>{player.name}</option>
+                      ))}
+                    </select>
+
+                    <label>使用台</label>
+                    <select
+                      value={boardNumber}
+                      onChange={event => setBoardNumber(event.target.value)}
+                      style={inputStyle}
+                    >
+                      <option value="">未指定</option>
+                      {[1, 2, 3, 4, 5].map(number => (
+                        <option key={number} value={number}>{number}番台</option>
+                      ))}
+                    </select>
+
+                    <label style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      margin: '8px 0 18px',
+                    }}>
+                      <input
+                        type="checkbox"
+                        checked={handicap}
+                        onChange={event => setHandicap(event.target.checked)}
+                      />
+                      ハンデあり（参考記録）
+                    </label>
+
+                    {legs.map((leg, index) => (
+                      <div key={index} style={{
+                        border: '1px solid #ddd',
+                        borderRadius: 8,
+                        padding: 12,
+                        marginBottom: 12,
+                      }}>
+                        <h4 style={{ marginTop: 0 }}>第{index + 1}レッグ</h4>
+
+                        <label>ゲーム種別</label>
+                        <select
+                          value={leg.gameType}
+                          onChange={event => updateLeg(index, 'gameType', event.target.value)}
+                          style={inputStyle}
+                        >
+                          {games.map(game => (
+                            <option key={game} value={game}>{game}</option>
+                          ))}
+                        </select>
+
+                        <label>勝者</label>
+                        <select
+                          value={leg.winnerId}
+                          onChange={event => updateLeg(index, 'winnerId', event.target.value)}
+                          style={inputStyle}
+                        >
+                          <option value="">選択してください</option>
+                          {playerAId && (
+                            <option value={playerAId}>
+                              {participants.find(player => player.id === playerAId)?.name || 'A'}
+                            </option>
+                          )}
+                          {playerBId && (
+                            <option value={playerBId}>
+                              {participants.find(player => player.id === playerBId)?.name || 'B'}
+                            </option>
+                          )}
+                        </select>
+
+                        <p style={{ fontSize: 13, fontWeight: 'bold' }}>
+                          スタッツ（任意入力）
+                        </p>
+                        <label>
+                          {participants.find(player => player.id === playerAId)?.name || 'プレイヤーA'}
+                          {leg.gameType === 'Cricket' ? ' MPR' : ' スタッツ'}
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={leg.playerAStat}
+                          onChange={event => updateLeg(index, 'playerAStat', event.target.value)}
+                          placeholder="未入力可"
+                          style={inputStyle}
+                        />
+                        <label>
+                          {participants.find(player => player.id === playerBId)?.name || 'プレイヤーB'}
+                          {leg.gameType === 'Cricket' ? ' MPR' : ' スタッツ'}
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={leg.playerBStat}
+                          onChange={event => updateLeg(index, 'playerBStat', event.target.value)}
+                          placeholder="未入力可"
+                          style={inputStyle}
+                        />
+                      </div>
+                    ))}
+
+                    <button
+                      onClick={saveMatch}
+                      disabled={matchSaving}
+                      style={buttonStyle}
+                    >
+                      {matchSaving ? '保存中...' : 'この試合を保存'}
+                    </button>
+
+                    {matchStatus && (
+                      <p style={{ color: matchStatus.includes('保存しました') ? '#16803c' : '#c62828' }}>
+                        {matchStatus}
+                      </p>
+                    )}
+                  </>
+                )}
+              </section>
+
+              <section style={{
+                border: '1px solid #bbb',
+                padding: 15,
+                borderRadius: 10,
+                marginBottom: 20,
+              }}>
+                <h3 style={{ marginTop: 0 }}>試合履歴</h3>
+                <button
+                  onClick={() => loadMatches()}
+                  disabled={matchesLoading}
+                  style={{ ...buttonStyle, background: '#444' }}
+                >
+                  {matchesLoading ? '読み込み中...' : '試合履歴を更新'}
+                </button>
+
+                {matchesStatus && (
+                  <p style={{ color: '#c62828' }}>{matchesStatus}</p>
+                )}
+
+                {matches.length === 0 ? (
+                  <p style={{ color: '#888' }}>まだ試合記録はありません。</p>
+                ) : (
+                  matches.map(match => (
+                    <article key={match.id} style={{
+                      borderTop: '1px solid #ddd',
+                      padding: '12px 0',
+                    }}>
+                      <strong>
+                        {match.playerAName} vs {match.playerBName}
+                      </strong>
+                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+                        {match.aLegWins} - {match.bLegWins} レッグ
+                        {match.completed ? '（試合終了）' : '（未決着）'}
+                      </p>
+                      <p style={{ margin: '4px 0', fontSize: 12, color: '#777' }}>
+                        {match.boardNumber ? `${match.boardNumber}番台・` : ''}
+                        {match.handicap ? 'ハンデあり・' : ''}
+                        {new Date(match.createdAt).toLocaleString('ja-JP')}
+                      </p>
+                      {[1, 2, 3].map(number => (
+                        <p key={number} style={{ margin: '4px 0', fontSize: 13 }}>
+                          第{number}レッグ：
+                          {String(match[`leg${number}Game`] || '')} ／
+                          {match[`leg${number}WinnerId`] === match.playerAId
+                            ? match.playerAName
+                            : match[`leg${number}WinnerId`] === match.playerBId
+                              ? match.playerBName
+                              : '勝者未設定'}
+                        </p>
+                      ))}
+                    </article>
+                  ))
+                )}
+              </section>
+
+              <section style={{
+                border: '1px solid #bbb',
+                padding: 15,
+                borderRadius: 10,
+              }}>
+                <h3 style={{ marginTop: 0 }}>成績・ランキング</h3>
+                <p style={{ fontSize: 13, color: '#666' }}>
+                  完了した試合のみ集計します。順位はレッグ勝率順です。
+                </p>
+                <p>
+                  完了試合数：<strong>{completedMatches.length}</strong> 試合
+                </p>
+
+                {playerStats.length === 0 ? (
+                  <p style={{ color: '#888' }}>参加者がいません。</p>
+                ) : (
+                  playerStats.map((player, index) => (
+                    <article key={player.id} style={{
+                      borderTop: '1px solid #ddd',
+                      padding: '12px 0',
+                    }}>
+                      <strong>
+                        {index + 1}位　{player.name}
+                      </strong>
+                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+                        試合：{player.played}試合（{player.wins}勝{player.losses}敗）
+                      </p>
+                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+                        レッグ：{player.legsWon}勝{player.legsLost}敗
+                      </p>
+                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+                        レッグ勝率：{player.legsWon + player.legsLost
+                          ? `${player.legRate.toFixed(1)}%`
+                          : '—'}
+                      </p>
+                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+                        試合勝率：{player.played
+                          ? `${player.winRate.toFixed(1)}%`
+                          : '—'}
+                      </p>
+                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+                        01平均：{average(player.oneZeroOne)}
+                        （{player.oneZeroOne.length}件）
+                      </p>
+                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+                        Cricket MPR：{average(player.cricket)}
+                        （{player.cricket.length}件）
+                      </p>
+
+                      <details style={{ marginTop: 8 }}>
+                        <summary>対戦相手別の成績</summary>
+                        {opponentStats(player.id).length === 0 ? (
+                          <p style={{ color: '#888' }}>対戦記録はありません。</p>
+                        ) : (
+                          opponentStats(player.id).map(opponent => (
+                            <p key={opponent.id} style={{ fontSize: 13 }}>
+                              {opponent.name}：{opponent.wins}勝{opponent.losses}敗
+                              （{opponent.played}試合）
+                            </p>
+                          ))
+                        )}
+                      </details>
+                    </article>
+                  ))
+                )}
+              </section>
+            </>
+          )}
 
           <button onClick={closeMeeting} style={{
             marginTop: 18,
