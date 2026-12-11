@@ -44,6 +44,8 @@ type Match = {
   [key: string]: unknown;
 };
 
+type AccessType = 'participant' | 'admin';
+
 const inputStyle = {
   boxSizing: 'border-box' as const,
   width: '100%',
@@ -65,6 +67,7 @@ const buttonStyle = {
 };
 
 const games = ['501', '701', 'Cricket', 'Count Up'];
+const STORAGE_DAYS = 30;
 
 function newLeg(): Leg {
   return {
@@ -77,7 +80,67 @@ function newLeg(): Leg {
 
 function average(values: number[]): string {
   if (!values.length) return '—';
-  return (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(2);
+  return (
+    values.reduce((sum, value) => sum + value, 0) / values.length
+  ).toFixed(2);
+}
+
+function storageKey(meetingId: string, type: AccessType): string {
+  return `dart-access-${meetingId}-${type}`;
+}
+
+function saveAccess(
+  meetingId: string,
+  type: AccessType,
+  code: string
+) {
+  try {
+    localStorage.setItem(
+      storageKey(meetingId, type),
+      JSON.stringify({
+        code,
+        expiresAt: Date.now() + STORAGE_DAYS * 24 * 60 * 60 * 1000,
+      })
+    );
+  } catch {
+    // 保存できない環境では、その場の認証だけで利用する
+  }
+}
+
+function readAccess(
+  meetingId: string,
+  type: AccessType
+): string {
+  try {
+    const raw = localStorage.getItem(storageKey(meetingId, type));
+    if (!raw) return '';
+
+    const saved = JSON.parse(raw) as {
+      code?: string;
+      expiresAt?: number;
+    };
+
+    if (
+      !saved.code ||
+      !saved.expiresAt ||
+      saved.expiresAt < Date.now()
+    ) {
+      localStorage.removeItem(storageKey(meetingId, type));
+      return '';
+    }
+
+    return saved.code;
+  } catch {
+    return '';
+  }
+}
+
+function clearAccess(meetingId: string, type: AccessType) {
+  try {
+    localStorage.removeItem(storageKey(meetingId, type));
+  } catch {
+    // 何もしない
+  }
 }
 
 export default function App() {
@@ -103,6 +166,9 @@ export default function App() {
   const [adminAuthenticated, setAdminAuthenticated] = useState(false);
   const [adminLoading, setAdminLoading] = useState(false);
 
+  const [activeAccessType, setActiveAccessType] =
+    useState<AccessType>('participant');
+
   const [masterKey, setMasterKey] = useState('');
   const [masterMeetings, setMasterMeetings] = useState<Meeting[]>([]);
   const [masterStatus, setMasterStatus] = useState('');
@@ -114,7 +180,11 @@ export default function App() {
   const [playerBId, setPlayerBId] = useState('');
   const [boardNumber, setBoardNumber] = useState('');
   const [handicap, setHandicap] = useState(false);
-  const [legs, setLegs] = useState<Leg[]>([newLeg(), newLeg(), newLeg()]);
+  const [legs, setLegs] = useState<Leg[]>([
+    newLeg(),
+    newLeg(),
+    newLeg(),
+  ]);
   const [matchStatus, setMatchStatus] = useState('');
   const [matchSaving, setMatchSaving] = useState(false);
   const [matches, setMatches] = useState<Match[]>([]);
@@ -140,7 +210,9 @@ export default function App() {
         };
 
         if (!response.ok || !sessionResult.authenticated) {
-          throw new Error(sessionResult.error || '認証確認に失敗しました');
+          throw new Error(
+            sessionResult.error || '認証確認に失敗しました'
+          );
         }
 
         const meetingsResponse = await fetch('/api/meetings', {
@@ -153,7 +225,9 @@ export default function App() {
         };
 
         if (!meetingsResponse.ok) {
-          throw new Error(meetingsResult.error || '練習会一覧を取得できませんでした');
+          throw new Error(
+            meetingsResult.error || '練習会一覧を取得できませんでした'
+          );
         }
 
         if (active) {
@@ -165,7 +239,9 @@ export default function App() {
       } catch (error) {
         if (active) {
           setAuthStatus('接続できませんでした');
-          setAuthError(error instanceof Error ? error.message : '不明なエラー');
+          setAuthError(
+            error instanceof Error ? error.message : '不明なエラー'
+          );
         }
       }
     }
@@ -176,6 +252,21 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  function accessHeaders(
+    type: AccessType,
+    code: string
+  ): Record<string, string> {
+    return type === 'admin'
+      ? { 'X-Admin-Code': code }
+      : { 'X-Participant-Code': code };
+  }
+
+  function currentCode(): string {
+    return activeAccessType === 'admin'
+      ? adminCode.trim().toUpperCase()
+      : participantCode.trim().toUpperCase();
+  }
 
   async function createMeeting() {
     const name = title.trim();
@@ -211,12 +302,16 @@ export default function App() {
       };
 
       if (!response.ok || !result.meeting) {
-        throw new Error(result.error || '練習会を作成できませんでした');
+        throw new Error(
+          result.error || '練習会を作成できませんでした'
+        );
       }
 
       setMeetings(current => [
         result.meeting!,
-        ...current.filter(meeting => meeting.id !== result.meeting!.id),
+        ...current.filter(
+          meeting => meeting.id !== result.meeting!.id
+        ),
       ]);
 
       setCreatedAccess({
@@ -228,51 +323,118 @@ export default function App() {
       setTitle('');
       setShowCreate(false);
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : '不明なエラー');
+      setAuthError(
+        error instanceof Error ? error.message : '不明なエラー'
+      );
     } finally {
       setSaving(false);
     }
   }
 
-  async function loadParticipants() {
-    if (!selectedMeeting || !idToken || !participantCode.trim()) {
+  async function fetchParticipants(
+    meeting: Meeting,
+    token: string,
+    type: AccessType,
+    code: string
+  ): Promise<Participant[]> {
+    const response = await fetch(
+      `/api/meetings/${encodeURIComponent(meeting.id)}/participants`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...accessHeaders(type, code),
+        },
+      }
+    );
+
+    const result = await response.json() as {
+      participants?: Participant[];
+      error?: string;
+    };
+
+    if (!response.ok) {
+      throw new Error(
+        result.error === 'INVALID_PARTICIPANT_CODE'
+          ? 'コードが違います。'
+          : result.error || '参加者一覧を取得できませんでした'
+      );
+    }
+
+    return result.participants || [];
+  }
+
+  async function fetchMatches(
+    meeting: Meeting,
+    token: string,
+    type: AccessType,
+    code: string
+  ): Promise<Match[]> {
+    const response = await fetch(
+      `/api/meetings/${encodeURIComponent(meeting.id)}/matches`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...accessHeaders(type, code),
+        },
+      }
+    );
+
+    const result = await response.json() as {
+      matches?: Match[];
+      error?: string;
+    };
+
+    if (!response.ok) {
+      throw new Error(
+        result.error || '試合履歴を取得できませんでした'
+      );
+    }
+
+    return result.matches || [];
+  }
+
+  async function authenticateParticipant(
+    codeInput = participantCode
+  ) {
+    if (!selectedMeeting || !idToken || !codeInput.trim()) {
       setParticipantStatus('参加者用コードを入力してください。');
       return;
     }
+
+    const code = codeInput.trim().toUpperCase();
 
     setParticipantLoading(true);
     setParticipantStatus('');
 
     try {
-      const response = await fetch(
-        `/api/meetings/${encodeURIComponent(selectedMeeting.id)}/participants`,
-        {
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-            'X-Participant-Code': participantCode.trim().toUpperCase(),
-          },
-        }
+      const loadedParticipants = await fetchParticipants(
+        selectedMeeting,
+        idToken,
+        'participant',
+        code
       );
 
-      const result = await response.json() as {
-        participants?: Participant[];
-        error?: string;
-      };
+      const loadedMatches = await fetchMatches(
+        selectedMeeting,
+        idToken,
+        'participant',
+        code
+      );
 
-      if (!response.ok) {
-        if (result.error === 'INVALID_PARTICIPANT_CODE') {
-          throw new Error('参加者用コードが違います。');
-        }
-        throw new Error(result.error || '参加者一覧を取得できませんでした');
-      }
-
-      setParticipants(result.participants || []);
+      setParticipants(loadedParticipants);
+      setMatches(loadedMatches);
+      setParticipantCode(code);
       setParticipantAuthenticated(true);
-      setParticipantStatus('認証しました。参加者を登録できます。');
+      setActiveAccessType('participant');
+      saveAccess(selectedMeeting.id, 'participant', code);
+      setParticipantStatus('認証しました。試合結果の入力・確認ができます。');
+      setMatchesStatus('');
     } catch (error) {
       setParticipantAuthenticated(false);
-      setParticipants([]);
-      setParticipantStatus(error instanceof Error ? error.message : 'エラーが発生しました');
+      setParticipantStatus(
+        error instanceof Error ? error.message : '認証に失敗しました'
+      );
+      clearAccess(selectedMeeting.id, 'participant');
     } finally {
       setParticipantLoading(false);
     }
@@ -282,6 +444,13 @@ export default function App() {
     const name = participantName.trim();
 
     if (!selectedMeeting || !idToken) return;
+
+    const code = currentCode();
+
+    if (!code) {
+      setParticipantStatus('先にコード認証をしてください。');
+      return;
+    }
 
     if (!name) {
       setParticipantStatus('参加者名を入力してください。');
@@ -299,7 +468,7 @@ export default function App() {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${idToken}`,
-            'X-Participant-Code': participantCode.trim().toUpperCase(),
+            ...accessHeaders(activeAccessType, code),
           },
           body: JSON.stringify({ name }),
         }
@@ -311,33 +480,41 @@ export default function App() {
       };
 
       if (!response.ok || !result.participant) {
-        if (result.error === 'DUPLICATE_PARTICIPANT') {
-          throw new Error('同じ名前の参加者がすでに登録されています。');
-        }
-        if (result.error === 'PARTICIPANT_LIMIT_REACHED') {
-          throw new Error('参加者は最大16人までです。');
-        }
-        if (result.error === 'INVALID_PARTICIPANT_CODE') {
-          throw new Error('参加者用コードが違います。');
-        }
-        throw new Error(result.error || '参加者を登録できませんでした');
+        const messages: Record<string, string> = {
+          DUPLICATE_PARTICIPANT: '同じ名前の参加者がすでに登録されています。',
+          PARTICIPANT_LIMIT_REACHED: '参加者は最大16人までです。',
+          INVALID_PARTICIPANT_CODE: '参加者用コードが違います。',
+        };
+
+        throw new Error(
+          messages[result.error || ''] ||
+          result.error ||
+          '参加者を登録できませんでした'
+        );
       }
 
-      setParticipants(current => [...current, result.participant!]);
+      setParticipants(current => [
+        ...current,
+        result.participant!,
+      ]);
       setParticipantName('');
       setParticipantStatus('参加者を登録しました。');
     } catch (error) {
-      setParticipantStatus(error instanceof Error ? error.message : 'エラーが発生しました');
+      setParticipantStatus(
+        error instanceof Error ? error.message : 'エラーが発生しました'
+      );
     } finally {
       setParticipantLoading(false);
     }
   }
 
-  async function checkAdminCode() {
-    if (!selectedMeeting || !idToken || !adminCode.trim()) {
+  async function checkAdminCode(codeInput = adminCode) {
+    if (!selectedMeeting || !idToken || !codeInput.trim()) {
       setAdminStatus('管理用コードを入力してください。');
       return;
     }
+
+    const code = codeInput.trim().toUpperCase();
 
     setAdminLoading(true);
     setAdminStatus('');
@@ -351,9 +528,7 @@ export default function App() {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${idToken}`,
           },
-          body: JSON.stringify({
-            adminCode: adminCode.trim().toUpperCase(),
-          }),
+          body: JSON.stringify({ adminCode: code }),
         }
       );
 
@@ -363,60 +538,81 @@ export default function App() {
       };
 
       if (!response.ok || !result.authorized) {
-        if (result.error === 'INVALID_ADMIN_CODE') {
-          throw new Error('管理用コードが違います。');
-        }
-        throw new Error(result.error || '管理者認証に失敗しました');
+        throw new Error(
+          result.error === 'INVALID_ADMIN_CODE'
+            ? '管理用コードが違います。'
+            : result.error || '管理者認証に失敗しました'
+        );
       }
 
+      const loadedParticipants = await fetchParticipants(
+        selectedMeeting,
+        idToken,
+        'admin',
+        code
+      );
+
+      const loadedMatches = await fetchMatches(
+        selectedMeeting,
+        idToken,
+        'admin',
+        code
+      );
+
+      setAdminCode(code);
       setAdminAuthenticated(true);
+      setActiveAccessType('admin');
+      setParticipants(loadedParticipants);
+      setMatches(loadedMatches);
+      saveAccess(selectedMeeting.id, 'admin', code);
       setAdminStatus('管理者認証に成功しました。');
-      await loadMatches(adminCode.trim().toUpperCase());
+      setMatchesStatus('');
     } catch (error) {
       setAdminAuthenticated(false);
-      setAdminStatus(error instanceof Error ? error.message : 'エラーが発生しました');
+      setAdminStatus(
+        error instanceof Error ? error.message : '認証に失敗しました'
+      );
+      clearAccess(selectedMeeting.id, 'admin');
     } finally {
       setAdminLoading(false);
     }
   }
 
-  async function loadMatches(code = adminCode.trim().toUpperCase()) {
+  async function loadMatches(
+    code = currentCode(),
+    type = activeAccessType
+  ) {
     if (!selectedMeeting || !idToken || !code) return;
 
     setMatchesLoading(true);
     setMatchesStatus('');
 
     try {
-      const response = await fetch(
-        `/api/meetings/${encodeURIComponent(selectedMeeting.id)}/matches`,
-        {
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-            'X-Admin-Code': code,
-          },
-        }
+      const loaded = await fetchMatches(
+        selectedMeeting,
+        idToken,
+        type,
+        code
       );
-
-      const result = await response.json() as {
-        matches?: Match[];
-        error?: string;
-      };
-
-      if (!response.ok) {
-        throw new Error(result.error || '試合履歴を取得できませんでした');
-      }
-
-      setMatches(result.matches || []);
-      setMatchesStatus('');
+      setMatches(loaded);
     } catch (error) {
-      setMatchesStatus(error instanceof Error ? error.message : '試合履歴の取得に失敗しました');
+      setMatchesStatus(
+        error instanceof Error ? error.message : '試合履歴の取得に失敗しました'
+      );
     } finally {
       setMatchesLoading(false);
     }
   }
 
   async function saveMatch() {
-    if (!selectedMeeting || !idToken || !adminCode.trim()) return;
+    if (!selectedMeeting || !idToken) return;
+
+    const code = currentCode();
+
+    if (!code) {
+      setMatchStatus('先に参加者用コードまたは管理用コードで認証してください。');
+      return;
+    }
 
     if (!playerAId || !playerBId || playerAId === playerBId) {
       setMatchStatus('対戦する2人を選択してください。');
@@ -439,7 +635,7 @@ export default function App() {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${idToken}`,
-            'X-Admin-Code': adminCode.trim().toUpperCase(),
+            ...accessHeaders(activeAccessType, code),
           },
           body: JSON.stringify({
             playerAId,
@@ -449,8 +645,10 @@ export default function App() {
             legs: legs.map(leg => ({
               gameType: leg.gameType,
               winnerId: leg.winnerId,
-              playerAStat: leg.playerAStat === '' ? null : Number(leg.playerAStat),
-              playerBStat: leg.playerBStat === '' ? null : Number(leg.playerBStat),
+              playerAStat:
+                leg.playerAStat === '' ? null : Number(leg.playerAStat),
+              playerBStat:
+                leg.playerBStat === '' ? null : Number(leg.playerBStat),
             })),
           }),
         }
@@ -462,7 +660,9 @@ export default function App() {
       };
 
       if (!response.ok || !result.match) {
-        throw new Error(result.error || '試合を保存できませんでした');
+        throw new Error(
+          result.error || '試合を保存できませんでした'
+        );
       }
 
       setMatchStatus('試合を保存しました。');
@@ -471,18 +671,26 @@ export default function App() {
       setBoardNumber('');
       setHandicap(false);
       setLegs([newLeg(), newLeg(), newLeg()]);
-      await loadMatches();
+      await loadMatches(code, activeAccessType);
     } catch (error) {
-      setMatchStatus(error instanceof Error ? error.message : '試合の保存に失敗しました');
+      setMatchStatus(
+        error instanceof Error ? error.message : '試合の保存に失敗しました'
+      );
     } finally {
       setMatchSaving(false);
     }
   }
 
-  function updateLeg(index: number, key: keyof Leg, value: string) {
-    setLegs(current => current.map((leg, i) =>
-      i === index ? { ...leg, [key]: value } : leg
-    ));
+  function updateLeg(
+    index: number,
+    key: keyof Leg,
+    value: string
+  ) {
+    setLegs(current =>
+      current.map((leg, i) =>
+        i === index ? { ...leg, [key]: value } : leg
+      )
+    );
   }
 
   async function loadMasterMeetings() {
@@ -513,19 +721,24 @@ export default function App() {
       };
 
       if (!response.ok) {
-        if (result.error === 'INVALID_MASTER_KEY') {
-          throw new Error('マスターキーが違います。');
-        }
-        throw new Error(result.error || 'マスター管理の認証に失敗しました');
+        throw new Error(
+          result.error === 'INVALID_MASTER_KEY'
+            ? 'マスターキーが違います。'
+            : result.error || 'マスター管理の認証に失敗しました'
+        );
       }
 
       setMasterMeetings(result.meetings || []);
       setMasterAuthenticated(true);
-      setMasterStatus(`認証成功。全${(result.meetings || []).length}件の練習会を取得しました。`);
+      setMasterStatus(
+        `認証成功。全${(result.meetings || []).length}件の練習会を取得しました。`
+      );
     } catch (error) {
       setMasterAuthenticated(false);
       setMasterMeetings([]);
-      setMasterStatus(error instanceof Error ? error.message : 'エラーが発生しました');
+      setMasterStatus(
+        error instanceof Error ? error.message : 'エラーが発生しました'
+      );
     } finally {
       setMasterLoading(false);
     }
@@ -561,11 +774,17 @@ export default function App() {
       };
 
       if (!response.ok || !result.deleted) {
-        throw new Error(result.error || '練習会を削除できませんでした');
+        throw new Error(
+          result.error || '練習会を削除できませんでした'
+        );
       }
 
-      setMasterMeetings(current => current.filter(item => item.id !== meeting.id));
-      setMeetings(current => current.filter(item => item.id !== meeting.id));
+      setMasterMeetings(current =>
+        current.filter(item => item.id !== meeting.id)
+      );
+      setMeetings(current =>
+        current.filter(item => item.id !== meeting.id)
+      );
 
       if (selectedMeeting?.id === meeting.id) {
         setSelectedMeeting(null);
@@ -573,7 +792,9 @@ export default function App() {
 
       setMasterStatus(`「${meeting.title}」を削除しました。`);
     } catch (error) {
-      setMasterStatus(error instanceof Error ? error.message : '削除に失敗しました');
+      setMasterStatus(
+        error instanceof Error ? error.message : '削除に失敗しました'
+      );
     } finally {
       setDeletingMeetingId('');
     }
@@ -581,14 +802,15 @@ export default function App() {
 
   function openMeeting(meeting: Meeting) {
     setSelectedMeeting(meeting);
-    setParticipantCode('');
+    setParticipantCode(readAccess(meeting.id, 'participant'));
+    setAdminCode(readAccess(meeting.id, 'admin'));
     setParticipantName('');
     setParticipants([]);
     setParticipantStatus('');
     setParticipantAuthenticated(false);
-    setAdminCode('');
     setAdminStatus('');
     setAdminAuthenticated(false);
+    setActiveAccessType('participant');
     setMatches([]);
     setMatchesStatus('');
     setMatchStatus('');
@@ -603,9 +825,140 @@ export default function App() {
     setSelectedMeeting(null);
     setParticipantAuthenticated(false);
     setAdminAuthenticated(false);
+    setParticipants([]);
+    setMatches([]);
   }
 
+  function logoutAccess(type: AccessType) {
+    if (!selectedMeeting) return;
+
+    clearAccess(selectedMeeting.id, type);
+
+    if (type === 'participant') {
+      setParticipantCode('');
+      setParticipantAuthenticated(false);
+      setParticipantStatus('参加者コードの保存を解除しました。');
+    } else {
+      setAdminCode('');
+      setAdminAuthenticated(false);
+      setAdminStatus('管理者コードの保存を解除しました。');
+    }
+
+    if (
+      (type === 'participant' && activeAccessType === 'participant') ||
+      (type === 'admin' && activeAccessType === 'admin')
+    ) {
+      if (type === 'admin' && participantAuthenticated) {
+        setActiveAccessType('participant');
+      } else if (type === 'participant' && adminAuthenticated) {
+        setActiveAccessType('admin');
+      } else {
+        setMatches([]);
+        setParticipants([]);
+      }
+    }
+  }
+
+  // 保存済みコードは、練習会を開くたびにサーバーで再認証する
+  useEffect(() => {
+    if (!selectedMeeting || !idToken) return;
+
+    let active = true;
+
+    async function restoreAccess() {
+      const savedAdmin = readAccess(selectedMeeting!.id, 'admin');
+      const savedParticipant = readAccess(
+        selectedMeeting!.id,
+        'participant'
+      );
+
+      if (savedAdmin) {
+        try {
+          const response = await fetch(
+            `/api/meetings/${encodeURIComponent(selectedMeeting!.id)}/admin-check`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({ adminCode: savedAdmin }),
+            }
+          );
+
+          const result = await response.json() as {
+            authorized?: boolean;
+          };
+
+          if (active && response.ok && result.authorized) {
+            const loadedParticipants = await fetchParticipants(
+              selectedMeeting!,
+              idToken,
+              'admin',
+              savedAdmin
+            );
+            const loadedMatches = await fetchMatches(
+              selectedMeeting!,
+              idToken,
+              'admin',
+              savedAdmin
+            );
+
+            if (active) {
+              setAdminCode(savedAdmin);
+              setAdminAuthenticated(true);
+              setActiveAccessType('admin');
+              setParticipants(loadedParticipants);
+              setMatches(loadedMatches);
+              setAdminStatus('保存済みの管理者コードを再認証しました。');
+            }
+            return;
+          }
+        } catch {
+          // 無効な保存コードは解除して次の認証を試す
+        }
+
+        clearAccess(selectedMeeting!.id, 'admin');
+      }
+
+      if (savedParticipant) {
+        try {
+          const loadedParticipants = await fetchParticipants(
+            selectedMeeting!,
+            idToken,
+            'participant',
+            savedParticipant
+          );
+          const loadedMatches = await fetchMatches(
+            selectedMeeting!,
+            idToken,
+            'participant',
+            savedParticipant
+          );
+
+          if (active) {
+            setParticipantCode(savedParticipant);
+            setParticipantAuthenticated(true);
+            setActiveAccessType('participant');
+            setParticipants(loadedParticipants);
+            setMatches(loadedMatches);
+            setParticipantStatus('保存済みの参加者コードを再認証しました。');
+          }
+        } catch {
+          clearAccess(selectedMeeting!.id, 'participant');
+        }
+      }
+    }
+
+    restoreAccess();
+
+    return () => {
+      active = false;
+    };
+  }, [selectedMeeting, idToken]);
+
   const completedMatches = matches.filter(match => match.completed);
+  const hasAccess = participantAuthenticated || adminAuthenticated;
 
   const playerStats = participants.map(player => {
     let played = 0;
@@ -619,10 +972,15 @@ export default function App() {
     completedMatches.forEach(match => {
       const isA = match.playerAId === player.id;
       const isB = match.playerBId === player.id;
+
       if (!isA && !isB) return;
 
       played++;
-      const won = isA ? match.aLegWins > match.bLegWins : match.bLegWins > match.aLegWins;
+
+      const won = isA
+        ? match.aLegWins > match.bLegWins
+        : match.bLegWins > match.aLegWins;
+
       if (won) wins++;
       else losses++;
 
@@ -632,11 +990,23 @@ export default function App() {
       for (let i = 1; i <= 3; i++) {
         const game = String(match[`leg${i}Game`] || '');
         const statKey = isA ? `leg${i}AStat` : `leg${i}BStat`;
-        const stat = Number(match[statKey]);
+        const rawStat = match[statKey];
 
-        if (match[statKey] !== undefined && match[statKey] !== null && Number.isFinite(stat)) {
-          if (game === '501' || game === '701') oneZeroOne.push(stat);
-          if (game === 'Cricket') cricket.push(stat);
+        if (
+          rawStat !== undefined &&
+          rawStat !== null &&
+          rawStat !== ''
+        ) {
+          const stat = Number(rawStat);
+
+          if (Number.isFinite(stat)) {
+            if (game === '501' || game === '701') {
+              oneZeroOne.push(stat);
+            }
+            if (game === 'Cricket') {
+              cricket.push(stat);
+            }
+          }
         }
       }
     });
@@ -656,9 +1026,14 @@ export default function App() {
       oneZeroOne,
       cricket,
     };
-  }).sort((a, b) => b.legRate - a.legRate || b.wins - a.wins);
+  }).sort(
+    (a, b) =>
+      b.winRate - a.winRate ||
+      b.legRate - a.legRate ||
+      b.wins - a.wins
+  );
 
-  const opponentStats = (playerId: string) => {
+  function opponentStats(playerId: string) {
     return participants
       .filter(opponent => opponent.id !== playerId)
       .map(opponent => {
@@ -667,12 +1042,17 @@ export default function App() {
         let losses = 0;
 
         completedMatches.forEach(match => {
-          const isA = match.playerAId === playerId && match.playerBId === opponent.id;
-          const isB = match.playerBId === playerId && match.playerAId === opponent.id;
+          const isA =
+            match.playerAId === playerId &&
+            match.playerBId === opponent.id;
+          const isB =
+            match.playerBId === playerId &&
+            match.playerAId === opponent.id;
 
           if (!isA && !isB) return;
 
           played++;
+
           const won = isA
             ? match.aLegWins > match.bLegWins
             : match.bLegWins > match.aLegWins;
@@ -683,139 +1063,122 @@ export default function App() {
 
         return { ...opponent, played, wins, losses };
       })
-      .filter(item => item.played > 0);
-  };
+      .filter(opponent => opponent.played > 0);
+  }
+
+  const selectedPlayerA = participants.find(
+    player => player.id === playerAId
+  );
+  const selectedPlayerB = participants.find(
+    player => player.id === playerBId
+  );
 
   return (
     <main style={{
-      maxWidth: 720,
+      maxWidth: 760,
       margin: '0 auto',
-      padding: 20,
+      padding: 16,
       fontFamily: 'sans-serif',
       color: '#222',
     }}>
-      <header style={{ marginBottom: 28 }}>
-        <h1 style={{ fontSize: 26, marginBottom: 6 }}>
-          Darts Practice Manager
-        </h1>
-        <p style={{ color: '#666', margin: 0 }}>
-          ダーツ練習会 管理アプリ
-        </p>
-      </header>
+      <h1 style={{ fontSize: 24 }}>Darts Practice Manager</h1>
 
-      <section style={{
-        background: '#f4f5f7',
-        padding: 14,
-        borderRadius: 10,
-        marginBottom: 24,
-        fontSize: 14,
+      <p style={{
+        fontSize: 13,
+        color: authError ? '#c62828' : '#16803c',
       }}>
-        <strong>接続状態：</strong>
-        <span>{authStatus}</span>
-        {authError && <p style={{ color: '#c62828', marginBottom: 0 }}>{authError}</p>}
-      </section>
-
-      {createdAccess && (
-        <section style={{
-          border: '2px solid #1769aa',
-          padding: 16,
-          borderRadius: 12,
-          marginBottom: 24,
-        }}>
-          <h2 style={{ fontSize: 19, marginTop: 0 }}>練習会を作成しました</h2>
-          <p>{createdAccess.title}</p>
-          <p>参加者用コード</p>
-          <p style={{ fontSize: 22, fontWeight: 'bold', letterSpacing: 2 }}>
-            {createdAccess.participantCode || '取得できませんでした'}
-          </p>
-          <p>管理者用コード</p>
-          <p style={{ fontSize: 22, fontWeight: 'bold', letterSpacing: 2 }}>
-            {createdAccess.adminCode || '取得できませんでした'}
-          </p>
-          <p style={{ fontSize: 13, color: '#666' }}>
-            コードを忘れないように控えてください。
-          </p>
-          <button onClick={() => setCreatedAccess(null)} style={{
-            padding: 10,
-            border: '1px solid #bbb',
-            borderRadius: 8,
-            background: 'white',
-            width: '100%',
-          }}>
-            閉じる
-          </button>
-        </section>
-      )}
+        {authStatus}
+        {authError ? `：${authError}` : ''}
+      </p>
 
       <section style={{
-        background: '#f4f5f7',
-        padding: 20,
+        marginTop: 20,
+        border: '1px solid #ddd',
         borderRadius: 12,
-        marginBottom: 24,
+        padding: 16,
       }}>
-        <h2 style={{ fontSize: 19, marginTop: 0 }}>練習会の管理</h2>
-        <p style={{ color: '#666', fontSize: 14 }}>
-          練習会を作成して、参加者や対戦結果を管理します。
-        </p>
+        <h2 style={{ fontSize: 19, marginTop: 0 }}>練習会一覧</h2>
+
         <button
-          onClick={() => setShowCreate(!showCreate)}
-          disabled={!idToken}
-          style={{
-            background: '#222',
-            color: 'white',
-            border: 0,
-            borderRadius: 8,
-            padding: '12px 18px',
-            fontSize: 15,
-            width: '100%',
-            opacity: idToken ? 1 : 0.5,
-          }}
+          onClick={() => setShowCreate(value => !value)}
+          style={buttonStyle}
         >
-          ＋ 新しい練習会を作成
+          {showCreate ? '作成画面を閉じる' : '新しい練習会を作成'}
         </button>
 
         {showCreate && (
-          <div style={{ marginTop: 18 }}>
-            <label style={{ display: 'block', marginBottom: 8 }}>練習会名</label>
+          <div style={{ marginTop: 16 }}>
             <input
               value={title}
               onChange={event => setTitle(event.target.value)}
-              placeholder="例：12月ダーツ練習会"
+              placeholder="練習会名"
+              maxLength={80}
               style={inputStyle}
             />
-            <button onClick={createMeeting} disabled={saving} style={buttonStyle}>
-              {saving ? '保存中...' : '作成する'}
+            <button
+              onClick={createMeeting}
+              disabled={saving || !idToken}
+              style={buttonStyle}
+            >
+              {saving ? '作成中...' : '練習会を作成する'}
             </button>
           </div>
         )}
-      </section>
 
-      <section>
-        <h2 style={{ fontSize: 19 }}>練習会一覧</h2>
-        {meetings.length === 0 ? (
-          <p style={{
-            color: '#888',
-            textAlign: 'center',
-            padding: 32,
-            background: '#fafafa',
-            borderRadius: 10,
+        {createdAccess && (
+          <div style={{
+            marginTop: 16,
+            padding: 14,
+            background: '#fff8df',
+            borderRadius: 8,
+            overflowWrap: 'anywhere',
           }}>
-            まだ練習会はありません。
+            <strong>練習会を作成しました：{createdAccess.title}</strong>
+            <p>参加者用コード</p>
+            <strong style={{ fontSize: 22 }}>
+              {createdAccess.participantCode}
+            </strong>
+            <p>管理者用コード</p>
+            <strong style={{ fontSize: 22 }}>
+              {createdAccess.adminCode}
+            </strong>
+            <p style={{ fontSize: 12, color: '#765' }}>
+              コードを控えてください。管理者用コードは参加者に共有しないでください。
+            </p>
+            <button
+              onClick={() => setCreatedAccess(null)}
+              style={{ ...buttonStyle, background: '#555' }}
+            >
+              閉じる
+            </button>
+          </div>
+        )}
+
+        {meetings.length === 0 ? (
+          <p style={{ color: '#888', marginTop: 18 }}>
+            練習会はまだありません。
           </p>
         ) : (
           meetings.map(meeting => (
             <article key={meeting.id} style={{
               border: '1px solid #ddd',
-              borderRadius: 10,
-              padding: 16,
-              marginBottom: 12,
+              borderRadius: 8,
+              padding: 12,
+              marginTop: 12,
             }}>
               <strong>{meeting.title}</strong>
-              <p style={{ color: '#888', fontSize: 13, marginBottom: 10 }}>
+              <p style={{
+                fontSize: 12,
+                color: '#888',
+                margin: '6px 0 10px',
+              }}>
                 作成日：{meeting.createdAt}
               </p>
-              <button onClick={() => openMeeting(meeting)} style={buttonStyle}>
-                参加者・管理者メニュー
+              <button
+                onClick={() => openMeeting(meeting)}
+                style={buttonStyle}
+              >
+                この練習会を開く
               </button>
             </article>
           ))
@@ -831,6 +1194,7 @@ export default function App() {
         <h2 style={{ fontSize: 19, marginTop: 0 }}>マスター管理</h2>
         <p style={{ fontSize: 14, color: '#666' }}>
           マスターキーで全練習会を管理します。通常の管理者コードとは別のキーです。
+          マスターキーは端末に保存されません。
         </p>
         <input
           type="password"
@@ -871,7 +1235,11 @@ export default function App() {
                   marginBottom: 10,
                 }}>
                   <strong>{meeting.title}</strong>
-                  <p style={{ fontSize: 12, color: '#888', margin: '6px 0 10px' }}>
+                  <p style={{
+                    fontSize: 12,
+                    color: '#888',
+                    margin: '6px 0 10px',
+                  }}>
                     作成日：{meeting.createdAt}
                   </p>
                   <button
@@ -883,7 +1251,9 @@ export default function App() {
                       opacity: deletingMeetingId === meeting.id ? 0.6 : 1,
                     }}
                   >
-                    {deletingMeetingId === meeting.id ? '削除中...' : 'この練習会を削除'}
+                    {deletingMeetingId === meeting.id
+                      ? '削除中...'
+                      : 'この練習会を削除'}
                   </button>
                 </article>
               ))
@@ -909,9 +1279,9 @@ export default function App() {
             borderRadius: 10,
             marginBottom: 20,
           }}>
-            <h3 style={{ marginTop: 0 }}>参加者登録</h3>
+            <h3 style={{ marginTop: 0 }}>参加者用コード</h3>
             <p style={{ fontSize: 14, color: '#666' }}>
-              参加者用コードを入力して認証してください。
+              参加者用コードで認証すると、参加者登録・試合結果入力・履歴・成績を利用できます。
             </p>
             <input
               value={participantCode}
@@ -921,52 +1291,30 @@ export default function App() {
               style={inputStyle}
             />
             <button
-              onClick={loadParticipants}
+              onClick={() => authenticateParticipant()}
               disabled={participantLoading}
               style={{ ...buttonStyle, background: '#222' }}
             >
-              {participantLoading ? '確認中...' : '参加者用コードを確認'}
+              {participantLoading ? '確認中...' : '参加者用コードで認証'}
             </button>
 
             {participantStatus && (
-              <p style={{ fontSize: 14, color: '#1769aa' }}>{participantStatus}</p>
+              <p style={{ fontSize: 14, color: '#1769aa' }}>
+                {participantStatus}
+              </p>
             )}
 
             {participantAuthenticated && (
-              <>
-                <div style={{ marginTop: 20 }}>
-                  <strong>参加者名（20文字以内）</strong>
-                  <input
-                    value={participantName}
-                    onChange={event => setParticipantName(event.target.value)}
-                    placeholder="参加者の名前"
-                    maxLength={20}
-                    style={{ ...inputStyle, marginTop: 8 }}
-                  />
-                  <button
-                    onClick={addParticipant}
-                    disabled={participantLoading || participants.length >= 16}
-                    style={buttonStyle}
-                  >
-                    参加者を登録する
-                  </button>
-                </div>
-
-                <h3 style={{ marginTop: 24 }}>
-                  登録済み参加者（{participants.length}/16人）
-                </h3>
-                {participants.length === 0 ? (
-                  <p style={{ color: '#888' }}>まだ参加者はいません。</p>
-                ) : (
-                  <ol>
-                    {participants.map(participant => (
-                      <li key={participant.id} style={{ padding: 5 }}>
-                        {participant.name}
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </>
+              <button
+                onClick={() => logoutAccess('participant')}
+                style={{
+                  ...buttonStyle,
+                  background: '#777',
+                  marginTop: 6,
+                }}
+              >
+                参加者コードの保存を解除
+              </button>
             )}
           </section>
 
@@ -978,9 +1326,10 @@ export default function App() {
           }}>
             <h3 style={{ marginTop: 0 }}>管理者認証</h3>
             <p style={{ fontSize: 14, color: '#666' }}>
-              管理者用コードを入力してください。
+              管理者コードでは参加者用機能に加えて、管理者機能を利用できます。
             </p>
             <input
+              type="password"
               value={adminCode}
               onChange={event => setAdminCode(event.target.value)}
               placeholder="管理者用コード"
@@ -988,11 +1337,11 @@ export default function App() {
               style={inputStyle}
             />
             <button
-              onClick={checkAdminCode}
+              onClick={() => checkAdminCode()}
               disabled={adminLoading}
               style={{ ...buttonStyle, background: '#333' }}
             >
-              {adminLoading ? '確認中...' : '管理者コードを確認'}
+              {adminLoading ? '確認中...' : '管理者コードで認証'}
             </button>
 
             {adminStatus && (
@@ -1003,10 +1352,81 @@ export default function App() {
                 {adminStatus}
               </p>
             )}
+
+            {adminAuthenticated && (
+              <button
+                onClick={() => logoutAccess('admin')}
+                style={{
+                  ...buttonStyle,
+                  background: '#777',
+                  marginTop: 6,
+                }}
+              >
+                管理者コードの保存を解除
+              </button>
+            )}
           </section>
 
-          {adminAuthenticated && (
+          {hasAccess && (
             <>
+              <p style={{
+                padding: 10,
+                background: '#e8f3eb',
+                borderRadius: 8,
+                fontSize: 14,
+              }}>
+                認証中：
+                {activeAccessType === 'admin'
+                  ? '管理者コード'
+                  : '参加者コード'}
+                （この端末では30日間保存）
+              </p>
+
+              <section style={{
+                border: '1px solid #bbb',
+                padding: 15,
+                borderRadius: 10,
+                marginBottom: 20,
+              }}>
+                <h3 style={{ marginTop: 0 }}>参加者登録・一覧</h3>
+
+                <p style={{ fontSize: 13, color: '#666' }}>
+                  登録済み参加者：{participants.length}/16人
+                </p>
+
+                <input
+                  value={participantName}
+                  onChange={event => setParticipantName(event.target.value)}
+                  placeholder="参加者名（20文字以内）"
+                  maxLength={20}
+                  style={inputStyle}
+                />
+                <button
+                  onClick={addParticipant}
+                  disabled={
+                    participantLoading ||
+                    participants.length >= 16
+                  }
+                  style={buttonStyle}
+                >
+                  {participantLoading ? '登録中...' : '参加者を登録する'}
+                </button>
+
+                {participants.length === 0 ? (
+                  <p style={{ color: '#888' }}>
+                    まだ参加者はいません。
+                  </p>
+                ) : (
+                  <ol>
+                    {participants.map(participant => (
+                      <li key={participant.id} style={{ padding: 5 }}>
+                        {participant.name}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </section>
+
               <section style={{
                 border: '1px solid #bbb',
                 padding: 15,
@@ -1029,13 +1449,17 @@ export default function App() {
                       value={playerAId}
                       onChange={event => {
                         setPlayerAId(event.target.value);
-                        if (event.target.value === playerBId) setPlayerBId('');
+                        if (event.target.value === playerBId) {
+                          setPlayerBId('');
+                        }
                       }}
                       style={inputStyle}
                     >
                       <option value="">選択してください</option>
                       {participants.map(player => (
-                        <option key={player.id} value={player.id}>{player.name}</option>
+                        <option key={player.id} value={player.id}>
+                          {player.name}
+                        </option>
                       ))}
                     </select>
 
@@ -1044,14 +1468,20 @@ export default function App() {
                       value={playerBId}
                       onChange={event => {
                         setPlayerBId(event.target.value);
-                        if (event.target.value === playerAId) setPlayerAId('');
+                        if (event.target.value === playerAId) {
+                          setPlayerAId('');
+                        }
                       }}
                       style={inputStyle}
                     >
                       <option value="">選択してください</option>
-                      {participants.filter(player => player.id !== playerAId).map(player => (
-                        <option key={player.id} value={player.id}>{player.name}</option>
-                      ))}
+                      {participants
+                        .filter(player => player.id !== playerAId)
+                        .map(player => (
+                          <option key={player.id} value={player.id}>
+                            {player.name}
+                          </option>
+                        ))}
                     </select>
 
                     <label>使用台</label>
@@ -1062,7 +1492,9 @@ export default function App() {
                     >
                       <option value="">未指定</option>
                       {[1, 2, 3, 4, 5].map(number => (
-                        <option key={number} value={number}>{number}番台</option>
+                        <option key={number} value={number}>
+                          {number}番台
+                        </option>
                       ))}
                     </select>
 
@@ -1087,64 +1519,89 @@ export default function App() {
                         padding: 12,
                         marginBottom: 12,
                       }}>
-                        <h4 style={{ marginTop: 0 }}>第{index + 1}レッグ</h4>
+                        <h4 style={{ marginTop: 0 }}>
+                          第{index + 1}レッグ
+                        </h4>
 
                         <label>ゲーム種別</label>
                         <select
                           value={leg.gameType}
-                          onChange={event => updateLeg(index, 'gameType', event.target.value)}
+                          onChange={event =>
+                            updateLeg(index, 'gameType', event.target.value)
+                          }
                           style={inputStyle}
                         >
                           {games.map(game => (
-                            <option key={game} value={game}>{game}</option>
+                            <option key={game} value={game}>
+                              {game}
+                            </option>
                           ))}
                         </select>
 
                         <label>勝者</label>
                         <select
                           value={leg.winnerId}
-                          onChange={event => updateLeg(index, 'winnerId', event.target.value)}
+                          onChange={event =>
+                            updateLeg(index, 'winnerId', event.target.value)
+                          }
                           style={inputStyle}
                         >
                           <option value="">選択してください</option>
                           {playerAId && (
                             <option value={playerAId}>
-                              {participants.find(player => player.id === playerAId)?.name || 'A'}
+                              {selectedPlayerA?.name || 'A'}
                             </option>
                           )}
                           {playerBId && (
                             <option value={playerBId}>
-                              {participants.find(player => player.id === playerBId)?.name || 'B'}
+                              {selectedPlayerB?.name || 'B'}
                             </option>
                           )}
                         </select>
 
-                        <p style={{ fontSize: 13, fontWeight: 'bold' }}>
+                        <p style={{
+                          fontSize: 13,
+                          fontWeight: 'bold',
+                        }}>
                           スタッツ（任意入力）
                         </p>
+
                         <label>
-                          {participants.find(player => player.id === playerAId)?.name || 'プレイヤーA'}
-                          {leg.gameType === 'Cricket' ? ' MPR' : ' スタッツ'}
+                          {selectedPlayerA?.name || 'プレイヤーA'}
+                          {leg.gameType === 'Cricket'
+                            ? ' MPR'
+                            : leg.gameType === 'Count Up'
+                              ? ' スタッツ'
+                              : ' 01スタッツ'}
                         </label>
                         <input
                           type="number"
                           min="0"
                           step="0.01"
                           value={leg.playerAStat}
-                          onChange={event => updateLeg(index, 'playerAStat', event.target.value)}
+                          onChange={event =>
+                            updateLeg(index, 'playerAStat', event.target.value)
+                          }
                           placeholder="未入力可"
                           style={inputStyle}
                         />
+
                         <label>
-                          {participants.find(player => player.id === playerBId)?.name || 'プレイヤーB'}
-                          {leg.gameType === 'Cricket' ? ' MPR' : ' スタッツ'}
+                          {selectedPlayerB?.name || 'プレイヤーB'}
+                          {leg.gameType === 'Cricket'
+                            ? ' MPR'
+                            : leg.gameType === 'Count Up'
+                              ? ' スタッツ'
+                              : ' 01スタッツ'}
                         </label>
                         <input
                           type="number"
                           min="0"
                           step="0.01"
                           value={leg.playerBStat}
-                          onChange={event => updateLeg(index, 'playerBStat', event.target.value)}
+                          onChange={event =>
+                            updateLeg(index, 'playerBStat', event.target.value)
+                          }
                           placeholder="未入力可"
                           style={inputStyle}
                         />
@@ -1160,7 +1617,11 @@ export default function App() {
                     </button>
 
                     {matchStatus && (
-                      <p style={{ color: matchStatus.includes('保存しました') ? '#16803c' : '#c62828' }}>
+                      <p style={{
+                        color: matchStatus.includes('保存しました')
+                          ? '#16803c'
+                          : '#c62828',
+                      }}>
                         {matchStatus}
                       </p>
                     )}
@@ -1184,11 +1645,15 @@ export default function App() {
                 </button>
 
                 {matchesStatus && (
-                  <p style={{ color: '#c62828' }}>{matchesStatus}</p>
+                  <p style={{ color: '#c62828' }}>
+                    {matchesStatus}
+                  </p>
                 )}
 
                 {matches.length === 0 ? (
-                  <p style={{ color: '#888' }}>まだ試合記録はありません。</p>
+                  <p style={{ color: '#888' }}>
+                    まだ試合記録はありません。
+                  </p>
                 ) : (
                   matches.map(match => (
                     <article key={match.id} style={{
@@ -1198,17 +1663,32 @@ export default function App() {
                       <strong>
                         {match.playerAName} vs {match.playerBName}
                       </strong>
-                      <p style={{ margin: '6px 0', fontSize: 14 }}>
+
+                      <p style={{
+                        margin: '6px 0',
+                        fontSize: 14,
+                      }}>
                         {match.aLegWins} - {match.bLegWins} レッグ
                         {match.completed ? '（試合終了）' : '（未決着）'}
                       </p>
-                      <p style={{ margin: '4px 0', fontSize: 12, color: '#777' }}>
-                        {match.boardNumber ? `${match.boardNumber}番台・` : ''}
+
+                      <p style={{
+                        margin: '4px 0',
+                        fontSize: 12,
+                        color: '#777',
+                      }}>
+                        {match.boardNumber
+                          ? `${match.boardNumber}番台・`
+                          : ''}
                         {match.handicap ? 'ハンデあり・' : ''}
                         {new Date(match.createdAt).toLocaleString('ja-JP')}
                       </p>
+
                       {[1, 2, 3].map(number => (
-                        <p key={number} style={{ margin: '4px 0', fontSize: 13 }}>
+                        <p key={number} style={{
+                          margin: '4px 0',
+                          fontSize: 13,
+                        }}>
                           第{number}レッグ：
                           {String(match[`leg${number}Game`] || '')} ／
                           {match[`leg${number}WinnerId`] === match.playerAId
@@ -1230,10 +1710,12 @@ export default function App() {
               }}>
                 <h3 style={{ marginTop: 0 }}>成績・ランキング</h3>
                 <p style={{ fontSize: 13, color: '#666' }}>
-                  完了した試合のみ集計します。順位はレッグ勝率順です。
+                  完了した試合のみ集計します。順位は試合勝率順です。
                 </p>
+
                 <p>
-                  完了試合数：<strong>{completedMatches.length}</strong> 試合
+                  完了試合数：
+                  <strong>{completedMatches.length}</strong> 試合
                 </p>
 
                 {playerStats.length === 0 ? (
@@ -1247,26 +1729,35 @@ export default function App() {
                       <strong>
                         {index + 1}位　{player.name}
                       </strong>
+
                       <p style={{ margin: '6px 0', fontSize: 14 }}>
-                        試合：{player.played}試合（{player.wins}勝{player.losses}敗）
+                        試合：{player.played}試合
+                        （{player.wins}勝{player.losses}敗）
                       </p>
+
                       <p style={{ margin: '6px 0', fontSize: 14 }}>
                         レッグ：{player.legsWon}勝{player.legsLost}敗
                       </p>
+
                       <p style={{ margin: '6px 0', fontSize: 14 }}>
-                        レッグ勝率：{player.legsWon + player.legsLost
+                        レッグ勝率：
+                        {player.legsWon + player.legsLost
                           ? `${player.legRate.toFixed(1)}%`
                           : '—'}
                       </p>
+
                       <p style={{ margin: '6px 0', fontSize: 14 }}>
-                        試合勝率：{player.played
+                        試合勝率：
+                        {player.played
                           ? `${player.winRate.toFixed(1)}%`
                           : '—'}
                       </p>
+
                       <p style={{ margin: '6px 0', fontSize: 14 }}>
                         01平均：{average(player.oneZeroOne)}
                         （{player.oneZeroOne.length}件）
                       </p>
+
                       <p style={{ margin: '6px 0', fontSize: 14 }}>
                         Cricket MPR：{average(player.cricket)}
                         （{player.cricket.length}件）
@@ -1275,11 +1766,14 @@ export default function App() {
                       <details style={{ marginTop: 8 }}>
                         <summary>対戦相手別の成績</summary>
                         {opponentStats(player.id).length === 0 ? (
-                          <p style={{ color: '#888' }}>対戦記録はありません。</p>
+                          <p style={{ color: '#888' }}>
+                            対戦記録はありません。
+                          </p>
                         ) : (
                           opponentStats(player.id).map(opponent => (
                             <p key={opponent.id} style={{ fontSize: 13 }}>
-                              {opponent.name}：{opponent.wins}勝{opponent.losses}敗
+                              {opponent.name}：
+                              {opponent.wins}勝{opponent.losses}敗
                               （{opponent.played}試合）
                             </p>
                           ))
@@ -1292,14 +1786,17 @@ export default function App() {
             </>
           )}
 
-          <button onClick={closeMeeting} style={{
-            marginTop: 18,
-            width: '100%',
-            padding: 10,
-            background: 'white',
-            border: '1px solid #bbb',
-            borderRadius: 8,
-          }}>
+          <button
+            onClick={closeMeeting}
+            style={{
+              marginTop: 18,
+              width: '100%',
+              padding: 10,
+              background: 'white',
+              border: '1px solid #bbb',
+              borderRadius: 8,
+            }}
+          >
             練習会一覧に戻る
           </button>
         </section>
