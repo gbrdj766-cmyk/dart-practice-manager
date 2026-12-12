@@ -1203,83 +1203,7 @@ export default function App() {
         )}
       </section>
 
-      <section style={{
-        marginTop: 32,
-        border: '2px solid #555',
-        borderRadius: 12,
-        padding: 18,
-      }}>
-        <h2 style={{ fontSize: 19, marginTop: 0 }}>マスター管理</h2>
-        <p style={{ fontSize: 14, color: '#666' }}>
-          マスターキーで全練習会を管理します。通常の管理者コードとは別のキーです。
-          マスターキーは端末に保存されません。
-        </p>
-        <input
-          type="password"
-          value={masterKey}
-          onChange={event => setMasterKey(event.target.value)}
-          placeholder="マスターキー"
-          autoComplete="off"
-          style={inputStyle}
-        />
-        <button
-          onClick={loadMasterMeetings}
-          disabled={masterLoading || !idToken}
-          style={{ ...buttonStyle, background: '#333' }}
-        >
-          {masterLoading ? '確認中...' : 'マスター認証・全件表示'}
 
-        </button>
-
-        {masterStatus && (
-          <p style={{
-            fontSize: 14,
-            color: masterAuthenticated ? '#16803c' : '#c62828',
-          }}>
-            {masterStatus}
-          </p>
-        )}
-
-        {masterAuthenticated && (
-          <div style={{ marginTop: 20 }}>
-            <h3>全練習会（{masterMeetings.length}件）</h3>
-            {masterMeetings.length === 0 ? (
-              <p style={{ color: '#888' }}>練習会はありません。</p>
-            ) : (
-              masterMeetings.map(meeting => (
-                <article key={meeting.id} style={{
-                  border: '1px solid #ddd',
-                  borderRadius: 8,
-                  padding: 12,
-                  marginBottom: 10,
-                }}>
-                  <strong>{meeting.title}</strong>
-                  <p style={{
-                    fontSize: 12,
-                    color: '#888',
-                    margin: '6px 0 10px',
-                  }}>
-                    作成日：{meeting.createdAt}
-                  </p>
-                  <button
-                    onClick={() => deleteMasterMeeting(meeting)}
-                    disabled={deletingMeetingId === meeting.id}
-                    style={{
-                      ...buttonStyle,
-                      background: '#b3261e',
-                      opacity: deletingMeetingId === meeting.id ? 0.6 : 1,
-                    }}
-                  >
-                    {deletingMeetingId === meeting.id
-                      ? '削除中...'
-                      : 'この練習会を削除'}
-                  </button>
-                </article>
-              ))
-            )}
-          </div>
-        )}
-      </section>
 
       {selectedMeeting && (
         <section style={{
@@ -1832,6 +1756,98 @@ export default function App() {
           </button>
         </section>
       )}
+
+      <details style={{ marginTop: 32 }}>
+        <summary style={{
+          padding: 14,
+          border: "1px solid #bbb",
+          borderRadius: 8,
+          background: "#f4f5f7",
+          fontWeight: "bold",
+          cursor: "pointer",
+        }}>
+          マスター管理（必要なときだけ開く）
+        </summary>
+        <div style={{ paddingTop: 8 }}>
+          <section style={{
+        marginTop: 32,
+        border: '2px solid #555',
+        borderRadius: 12,
+        padding: 18,
+      }}>
+        <h2 style={{ fontSize: 19, marginTop: 0 }}>マスター管理</h2>
+        <p style={{ fontSize: 14, color: '#666' }}>
+          マスターキーで全練習会を管理します。通常の管理者コードとは別のキーです。
+          マスターキーは端末に保存されません。
+        </p>
+        <input
+          type="password"
+          value={masterKey}
+          onChange={event => setMasterKey(event.target.value)}
+          placeholder="マスターキー"
+          autoComplete="off"
+          style={inputStyle}
+        />
+        <button
+          onClick={loadMasterMeetings}
+          disabled={masterLoading || !idToken}
+          style={{ ...buttonStyle, background: '#333' }}
+        >
+          {masterLoading ? '確認中...' : 'マスター認証・全件表示'}
+
+        </button>
+
+        {masterStatus && (
+          <p style={{
+            fontSize: 14,
+            color: masterAuthenticated ? '#16803c' : '#c62828',
+          }}>
+            {masterStatus}
+          </p>
+        )}
+
+        {masterAuthenticated && (
+          <div style={{ marginTop: 20 }}>
+            <h3>全練習会（{masterMeetings.length}件）</h3>
+            {masterMeetings.length === 0 ? (
+              <p style={{ color: '#888' }}>練習会はありません。</p>
+            ) : (
+              masterMeetings.map(meeting => (
+                <article key={meeting.id} style={{
+                  border: '1px solid #ddd',
+                  borderRadius: 8,
+                  padding: 12,
+                  marginBottom: 10,
+                }}>
+                  <strong>{meeting.title}</strong>
+                  <p style={{
+                    fontSize: 12,
+                    color: '#888',
+                    margin: '6px 0 10px',
+                  }}>
+                    作成日：{meeting.createdAt}
+                  </p>
+                  <button
+                    onClick={() => deleteMasterMeeting(meeting)}
+                    disabled={deletingMeetingId === meeting.id}
+                    style={{
+                      ...buttonStyle,
+                      background: '#b3261e',
+                      opacity: deletingMeetingId === meeting.id ? 0.6 : 1,
+                    }}
+                  >
+                    {deletingMeetingId === meeting.id
+                      ? '削除中...'
+                      : 'この練習会を削除'}
+                  </button>
+                </article>
+              ))
+            )}
+          </div>
+        )}
+          </section>
+        </div>
+      </details>
 
       <footer style={{
         marginTop: 40,
