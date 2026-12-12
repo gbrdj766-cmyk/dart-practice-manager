@@ -1,4 +1,3 @@
-
 interface Env {
   GOOGLE_SERVICE_ACCOUNT_JSON_V2: { get(): Promise<string> };
   DART_MASTER_KEY: { get(): Promise<string> };
@@ -516,130 +515,82 @@ async function handleMatches(
 
   if (request.method === 'POST') {
     const body = await request.json() as {
-      playerAId?: string;
-      playerBId?: string;
-      boardNumber?: number | null;
-      handicap?: boolean;
+      matchType?: 'singles' | 'doubles';
+      playerAId?: string; playerBId?: string;
+      teamAIds?: string[]; teamBIds?: string[];
+      boardNumber?: number | null; handicap?: boolean;
       legs?: Array<{
-        gameType?: string;
-        winnerId?: string | null;
-        playerAStat?: number | null;
-        playerBStat?: number | null;
+        gameType?: string; winnerId?: string | null;
+        playerAStat?: number | null; playerBStat?: number | null;
+        playerStats?: Record<string, number | null>;
       }>;
     };
-
-    const aId = body.playerAId || '';
-    const bId = body.playerBId || '';
-
-    if (!aId || !bId || aId === bId) {
+    const matchType = body.matchType === 'doubles' ? 'doubles' : 'singles';
+    const teamAIds = matchType === 'doubles' ? (body.teamAIds || []) : [body.playerAId || ''];
+    const teamBIds = matchType === 'doubles' ? (body.teamBIds || []) : [body.playerBId || ''];
+    const allIds = [...teamAIds, ...teamBIds];
+    if (teamAIds.length !== (matchType === 'doubles' ? 2 : 1) ||
+        teamBIds.length !== (matchType === 'doubles' ? 2 : 1) ||
+        allIds.some(id => !id) || new Set(allIds).size !== allIds.length) {
       return json({ error: 'INVALID_PLAYERS' }, 400);
     }
-
-    if (!Array.isArray(body.legs) || body.legs.length !== 3) {
-      return json({ error: 'THREE_LEGS_REQUIRED' }, 400);
-    }
-
-    if (
-      body.boardNumber != null &&
-      (!Number.isInteger(body.boardNumber) ||
-        body.boardNumber < 1 ||
-        body.boardNumber > 5)
-    ) {
+    if (!Array.isArray(body.legs) || body.legs.length !== 3) return json({ error: 'THREE_LEGS_REQUIRED' }, 400);
+    if (body.boardNumber != null && (!Number.isInteger(body.boardNumber) || body.boardNumber < 1 || body.boardNumber > 5)) {
       return json({ error: 'INVALID_BOARD_NUMBER' }, 400);
     }
-
-    const participantDocs = await listCollection(
-      token,
-      `/meetings/${encodeURIComponent(meetingId)}/participants`
-    );
-
-    const participants: Array<Record<string, unknown> & { id: string }> =
-      participantDocs.map(doc => ({
-        id: documentId(doc),
-        ...readFields(doc),
-      }));
-
-    const playerA = participants.find(player => player.id === aId);
-    const playerB = participants.find(player => player.id === bId);
-
-    if (!playerA || !playerB) {
-      return json({ error: 'PLAYER_NOT_FOUND' }, 400);
-    }
-
-    let aWins = 0;
-    let bWins = 0;
-
+    const participantDocs = await listCollection(token, `/meetings/${encodeURIComponent(meetingId)}/participants`);
+    const participants: Array<Record<string, unknown> & { id: string }> = participantDocs.map(doc => ({ id: documentId(doc), ...readFields(doc) }));
+    const selected = allIds.map(id => participants.find(player => player.id === id));
+    if (selected.some(player => !player)) return json({ error: 'PLAYER_NOT_FOUND' }, 400);
+    const byId = new Map(participants.map(player => [player.id, player]));
+    const teamANames = teamAIds.map(id => String(byId.get(id)?.name || ''));
+    const teamBNames = teamBIds.map(id => String(byId.get(id)?.name || ''));
+    let aWins = 0, bWins = 0;
     const legs = body.legs.map(leg => {
-      if (!leg || !MATCH_GAMES.has(String(leg.gameType))) {
-        throw new Error('INVALID_GAME_TYPE');
-      }
-
+      if (!leg || !MATCH_GAMES.has(String(leg.gameType))) throw new Error('INVALID_GAME_TYPE');
       const winnerId = leg.winnerId || '';
-
-      if (winnerId && winnerId !== aId && winnerId !== bId) {
-        throw new Error('INVALID_LEG_WINNER');
-      }
-
-      if (winnerId === aId) aWins++;
-      if (winnerId === bId) bWins++;
-
-      for (const stat of [leg.playerAStat, leg.playerBStat]) {
-        if (
-          stat != null &&
-          (typeof stat !== 'number' || !Number.isFinite(stat) || stat < 0)
-        ) {
-          throw new Error('INVALID_STAT');
+      const validWinner = matchType === 'doubles' ? (winnerId === 'A' || winnerId === 'B') : (winnerId === teamAIds[0] || winnerId === teamBIds[0]);
+      if (winnerId && !validWinner) throw new Error('INVALID_LEG_WINNER');
+      if (matchType === 'doubles') {
+        for (const [id, stat] of Object.entries(leg.playerStats || {})) {
+          if (!allIds.includes(id) || (stat != null && (typeof stat !== 'number' || !Number.isFinite(stat) || stat < 0))) throw new Error('INVALID_STAT');
+        }
+      } else {
+        for (const stat of [leg.playerAStat, leg.playerBStat]) {
+          if (stat != null && (typeof stat !== 'number' || !Number.isFinite(stat) || stat < 0)) throw new Error('INVALID_STAT');
         }
       }
-
-      return {
-        gameType: String(leg.gameType),
-        winnerId,
-        aStat: leg.playerAStat,
-        bStat: leg.playerBStat,
-      };
+      if (winnerId === (matchType === 'doubles' ? 'A' : teamAIds[0])) aWins++;
+      if (winnerId === (matchType === 'doubles' ? 'B' : teamBIds[0])) bWins++;
+      return { gameType: String(leg.gameType), winnerId, aStat: leg.playerAStat, bStat: leg.playerBStat, playerStats: leg.playerStats || {} };
     });
-
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
-
     const data: Record<string, unknown> = {
-      playerAId: aId,
-      playerAName: String(playerA.name),
-      playerBId: bId,
-      playerBName: String(playerB.name),
-      handicap: !!body.handicap,
-      completed: aWins >= 2 || bWins >= 2,
-      aLegWins: aWins,
-      bLegWins: bWins,
-      createdAt: now,
-      updatedAt: now,
+      matchType,
+      playerAId: teamAIds[0], playerAName: teamANames[0],
+      playerBId: teamBIds[0], playerBName: teamBNames[0],
+      teamAIdsJson: JSON.stringify(teamAIds), teamANamesJson: JSON.stringify(teamANames),
+      teamBIdsJson: JSON.stringify(teamBIds), teamBNamesJson: JSON.stringify(teamBNames),
+      handicap: !!body.handicap, completed: aWins >= 2 || bWins >= 2,
+      aLegWins: aWins, bLegWins: bWins, createdAt: now, updatedAt: now,
     };
-
-    if (body.boardNumber != null) {
-      data.boardNumber = body.boardNumber;
-    }
-
+    if (body.boardNumber != null) data.boardNumber = body.boardNumber;
     legs.forEach((leg, index) => {
       const number = index + 1;
       data[`leg${number}Game`] = leg.gameType;
       data[`leg${number}WinnerId`] = leg.winnerId;
-
-      if (leg.aStat != null) data[`leg${number}AStat`] = leg.aStat;
-      if (leg.bStat != null) data[`leg${number}BStat`] = leg.bStat;
-    });
-
-    const saved = await firestoreRequest(
-      token,
-      `${path}?documentId=${encodeURIComponent(id)}`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ fields: fields(data) }),
+      if (matchType === 'doubles') {
+        data[`leg${number}PlayerStatsJson`] = JSON.stringify(leg.playerStats);
+      } else {
+        if (leg.aStat != null) data[`leg${number}AStat`] = leg.aStat;
+        if (leg.bStat != null) data[`leg${number}BStat`] = leg.bStat;
       }
-    );
-
+    });
+    const saved = await firestoreRequest(token, `${path}?documentId=${encodeURIComponent(id)}`, {
+      method: 'POST', body: JSON.stringify({ fields: fields(data) }),
+    });
     if (!saved.ok) return json({ error: 'MATCH_SAVE_FAILED' }, 500);
-
     return json({ match: { id, ...data } }, 201);
   }
 

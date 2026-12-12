@@ -25,6 +25,7 @@ type Leg = {
   winnerId: string;
   playerAStat: string;
   playerBStat: string;
+  playerStats: Record<string, string>;
 };
 
 type Match = {
@@ -33,6 +34,11 @@ type Match = {
   playerAName: string;
   playerBId: string;
   playerBName: string;
+  matchType?: 'singles' | 'doubles';
+  teamAIdsJson?: string;
+  teamANamesJson?: string;
+  teamBIdsJson?: string;
+  teamBNamesJson?: string;
   handicap?: boolean;
   boardNumber?: number;
   completed: boolean;
@@ -74,6 +80,7 @@ function newLeg(): Leg {
     winnerId: '',
     playerAStat: '',
     playerBStat: '',
+    playerStats: {},
   };
 }
 
@@ -177,6 +184,9 @@ export default function App() {
 
   const [playerAId, setPlayerAId] = useState('');
   const [playerBId, setPlayerBId] = useState('');
+  const [matchType, setMatchType] = useState<'singles' | 'doubles'>('singles');
+  const [teamAIds, setTeamAIds] = useState<string[]>(['', '']);
+  const [teamBIds, setTeamBIds] = useState<string[]>(['', '']);
   const [boardNumber, setBoardNumber] = useState('');
   const [handicap, setHandicap] = useState(false);
   const [legs, setLegs] = useState<Leg[]>([
@@ -605,36 +615,31 @@ export default function App() {
 
   async function saveMatch() {
     if (!selectedMeeting || !idToken) return;
-
     const code = currentCode();
-
     if (!code) {
       setMatchStatus('先に参加者用コードまたは管理用コードで認証してください。');
       return;
     }
-
-    if (!playerAId || !playerBId || playerAId === playerBId) {
-      setMatchStatus('対戦する2人を選択してください。');
+    const selectedA = matchType === 'singles' ? [playerAId] : teamAIds;
+    const selectedB = matchType === 'singles' ? [playerBId] : teamBIds;
+    const allIds = [...selectedA, ...selectedB];
+    if (allIds.some(id => !id) || new Set(allIds).size !== allIds.length) {
+      setMatchStatus(matchType === 'singles'
+        ? '対戦する2人を選択してください。'
+        : '重複しない4人をA・B各チームに選択してください。');
       return;
     }
-
-    const firstTwoSameWinner =
-      Boolean(legs[0]?.winnerId) &&
-      legs[0].winnerId === legs[1]?.winnerId;
-
+    const firstTwoSameWinner = Boolean(legs[0]?.winnerId) && legs[0].winnerId === legs[1]?.winnerId;
     if (!legs[0]?.winnerId || !legs[1]?.winnerId) {
       setMatchStatus('第1・第2レッグの勝者を選択してください。');
       return;
     }
-
     if (!firstTwoSameWinner && !legs[2]?.winnerId) {
       setMatchStatus('1勝1敗のため、第3レッグの勝者を選択してください。');
       return;
     }
-
     setMatchSaving(true);
     setMatchStatus('');
-
     try {
       const response = await fetch(
         `/api/meetings/${encodeURIComponent(selectedMeeting.id)}/matches`,
@@ -646,58 +651,37 @@ export default function App() {
             ...accessHeaders(activeAccessType, code),
           },
           body: JSON.stringify({
-            playerAId,
-            playerBId,
+            matchType,
+            playerAId: selectedA[0],
+            playerBId: selectedB[0],
+            teamAIds: selectedA,
+            teamBIds: selectedB,
             boardNumber: boardNumber ? Number(boardNumber) : null,
             handicap,
             legs: legs.map((leg, index) => ({
               gameType: leg.gameType,
-              winnerId:
-                index === 2 && firstTwoSameWinner ? '' : leg.winnerId,
-              playerAStat:
-                index === 2 && firstTwoSameWinner
-                  ? null
-                  : leg.playerAStat === ''
-                    ? null
-                    : Number(leg.playerAStat),
-              playerBStat:
-                index === 2 && firstTwoSameWinner
-                  ? null
-                  : leg.playerBStat === ''
-                    ? null
-                    : Number(leg.playerBStat),
+              winnerId: index === 2 && firstTwoSameWinner ? '' : leg.winnerId,
+              playerAStat: matchType === 'singles' && !(index === 2 && firstTwoSameWinner) && leg.playerAStat !== '' ? Number(leg.playerAStat) : null,
+              playerBStat: matchType === 'singles' && !(index === 2 && firstTwoSameWinner) && leg.playerBStat !== '' ? Number(leg.playerBStat) : null,
+              playerStats: index === 2 && firstTwoSameWinner ? {} : Object.fromEntries(
+                Object.entries(leg.playerStats || {}).filter(([id, value]) => allIds.includes(id) && value !== '').map(([id, value]) => [id, Number(value)])
+              ),
             })),
           }),
         }
       );
-
-      const result = await response.json() as {
-        match?: Match;
-        error?: string;
-      };
-
-      if (!response.ok || !result.match) {
-        throw new Error(
-          result.error || '試合を保存できませんでした'
-        );
-      }
-
+      const result = await response.json() as { match?: Match; error?: string };
+      if (!response.ok || !result.match) throw new Error(result.error || '試合を保存できませんでした');
       setMatchStatus('試合を保存しました。');
-      setPlayerAId('');
-      setPlayerBId('');
-      setBoardNumber('');
-      setHandicap(false);
+      setPlayerAId(''); setPlayerBId('');
+      setTeamAIds(['', '']); setTeamBIds(['', '']);
+      setBoardNumber(''); setHandicap(false); setMatchType('singles');
       setLegs([newLeg(), newLeg(), newLeg()]);
       await loadMatches(code, activeAccessType);
     } catch (error) {
-      setMatchStatus(
-        error instanceof Error ? error.message : '試合の保存に失敗しました'
-      );
-    } finally {
-      setMatchSaving(false);
-    }
+      setMatchStatus(error instanceof Error ? error.message : '試合の保存に失敗しました');
+    } finally { setMatchSaving(false); }
   }
-
 
   function updateLeg(
     index: number,
@@ -709,6 +693,12 @@ export default function App() {
         i === index ? { ...leg, [key]: value } : leg
       )
     );
+  }
+
+  function updatePlayerLegStat(index: number, playerId: string, value: string) {
+    setLegs(current => current.map((leg, i) => i === index
+      ? { ...leg, playerStats: { ...(leg.playerStats || {}), [playerId]: value } }
+      : leg));
   }
 
   async function loadMasterMeetings() {
@@ -979,109 +969,67 @@ export default function App() {
   const hasAccess = participantAuthenticated || adminAuthenticated;
 
   const playerStats = participants.map(player => {
-    let played = 0;
-    let wins = 0;
-    let losses = 0;
-    let legsWon = 0;
-    let legsLost = 0;
+    let played = 0, wins = 0, losses = 0, legsWon = 0, legsLost = 0;
     const oneZeroOne: number[] = [];
     const cricket: number[] = [];
-
     completedMatches.forEach(match => {
-      const isA = match.playerAId === player.id;
-      const isB = match.playerBId === player.id;
-
+      const teamA: string[] = match.matchType === 'doubles' ? safeJsonArray(match.teamAIdsJson) : [match.playerAId];
+      const teamB: string[] = match.matchType === 'doubles' ? safeJsonArray(match.teamBIdsJson) : [match.playerBId];
+      const isA = teamA.includes(player.id), isB = teamB.includes(player.id);
       if (!isA && !isB) return;
-
       played++;
-
-      const won = isA
-        ? Number(match.aLegWins) > Number(match.bLegWins)
-        : Number(match.bLegWins) > Number(match.aLegWins);
-
-      if (won) wins++;
-      else losses++;
-
+      const won = isA ? Number(match.aLegWins) > Number(match.bLegWins) : Number(match.bLegWins) > Number(match.aLegWins);
+      if (won) wins++; else losses++;
       legsWon += Number(isA ? match.aLegWins : match.bLegWins) || 0;
       legsLost += Number(isA ? match.bLegWins : match.aLegWins) || 0;
-
       for (let i = 1; i <= 3; i++) {
         const game = String(match[`leg${i}Game`] || '');
-        const statKey = isA ? `leg${i}AStat` : `leg${i}BStat`;
-        const rawStat = match[statKey];
-
-        if (
-          rawStat !== undefined &&
-          rawStat !== null &&
-          rawStat !== ''
-        ) {
-          const stat = Number(rawStat);
-
+        let raw: unknown;
+        if (match.matchType === 'doubles') {
+          const stats = safeJsonObject(match[`leg${i}PlayerStatsJson`]);
+          raw = stats[player.id];
+        } else {
+          raw = match[isA ? `leg${i}AStat` : `leg${i}BStat`];
+        }
+        if (raw !== undefined && raw !== null && raw !== '') {
+          const stat = Number(raw);
           if (Number.isFinite(stat)) {
-            if (game === '501' || game === '701') {
-              oneZeroOne.push(stat);
-            }
-            if (game === 'Cricket') {
-              cricket.push(stat);
-            }
+            if (game === '501' || game === '701') oneZeroOne.push(stat);
+            if (game === 'Cricket') cricket.push(stat);
           }
         }
       }
     });
-
     const legTotal = legsWon + legsLost;
+    return { id: player.id, name: player.name, played, wins, losses, legsWon, legsLost,
+      legRate: legTotal ? legsWon / legTotal * 100 : 0, winRate: played ? wins / played * 100 : 0,
+      oneZeroOne, cricket };
+  }).sort((a,b) => b.winRate-a.winRate || b.legRate-a.legRate || b.wins-a.wins);
 
-    return {
-      id: player.id,
-      name: player.name,
-      played,
-      wins,
-      losses,
-      legsWon,
-      legsLost,
-      legRate: legTotal ? legsWon / legTotal * 100 : 0,
-      winRate: played ? wins / played * 100 : 0,
-      oneZeroOne,
-      cricket,
-    };
-  }).sort(
-    (a, b) =>
-      b.winRate - a.winRate ||
-      b.legRate - a.legRate ||
-      b.wins - a.wins
-  );
+  function safeJsonArray(value: unknown): string[] {
+    try { const parsed = JSON.parse(String(value || '[]')); return Array.isArray(parsed) ? parsed.map(String) : []; }
+    catch { return []; }
+  }
+  function safeJsonObject(value: unknown): Record<string, unknown> {
+    try { const parsed = JSON.parse(String(value || '{}')); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}; }
+    catch { return {}; }
+  }
 
   function opponentStats(playerId: string) {
-    return participants
-      .filter(opponent => opponent.id !== playerId)
-      .map(opponent => {
-        let played = 0;
-        let wins = 0;
-        let losses = 0;
-
-        completedMatches.forEach(match => {
-          const isA =
-            match.playerAId === playerId &&
-            match.playerBId === opponent.id;
-          const isB =
-            match.playerBId === playerId &&
-            match.playerAId === opponent.id;
-
-          if (!isA && !isB) return;
-
-          played++;
-
-          const won = isA
-            ? Number(match.aLegWins) > Number(match.bLegWins)
-            : Number(match.bLegWins) > Number(match.aLegWins);
-
-          if (won) wins++;
-          else losses++;
-        });
-
-        return { ...opponent, played, wins, losses };
-      })
-      .filter(opponent => opponent.played > 0);
+    return participants.filter(opponent => opponent.id !== playerId).map(opponent => {
+      let played = 0, wins = 0, losses = 0;
+      completedMatches.forEach(match => {
+        const teamA: string[] = match.matchType === 'doubles' ? safeJsonArray(match.teamAIdsJson) : [match.playerAId];
+        const teamB: string[] = match.matchType === 'doubles' ? safeJsonArray(match.teamBIdsJson) : [match.playerBId];
+        const playerSide = teamA.includes(playerId) ? 'A' : teamB.includes(playerId) ? 'B' : '';
+        const opponentSide = teamA.includes(opponent.id) ? 'A' : teamB.includes(opponent.id) ? 'B' : '';
+        if (!playerSide || !opponentSide || playerSide === opponentSide) return;
+        played++;
+        const won = playerSide === 'A' ? Number(match.aLegWins) > Number(match.bLegWins) : Number(match.bLegWins) > Number(match.aLegWins);
+        if (won) wins++; else losses++;
+      });
+      return { ...opponent, played, wins, losses };
+    }).filter(opponent => opponent.played > 0);
   }
 
   const selectedPlayerA = participants.find(
@@ -1090,6 +1038,9 @@ export default function App() {
   const selectedPlayerB = participants.find(
     player => player.id === playerBId
   );
+  const selectedTeamA = teamAIds.map(id => participants.find(player => player.id === id)).filter(Boolean) as Participant[];
+  const selectedTeamB = teamBIds.map(id => participants.find(player => player.id === id)).filter(Boolean) as Participant[];
+  const selectedDoublesIds = [...teamAIds, ...teamBIds].filter(Boolean);
 
   return (
     <main style={{
@@ -1331,55 +1282,38 @@ export default function App() {
               }}>
                 <h3 style={{ marginTop: 0 }}>試合記録</h3>
                 <p style={{ color: '#666', fontSize: 13 }}>
-                  2勝先取の3レッグ制です。2連勝した場合、第3レッグは行いません。未入力のスタッツは集計対象外です。
+                  2勝先取の3レッグ制です。2連勝した場合、第3レッグは行いません。スタッツは個人ごとに入力し、未入力は集計対象外です。
                 </p>
-
                 {participants.length < 2 ? (
-                  <p style={{ color: '#b3261e' }}>
-                    試合を登録するには、参加者を2人以上登録してください。
-                  </p>
-                ) : (
-                  <>
+                  <p style={{ color: '#b3261e' }}>試合を登録するには、参加者を2人以上登録してください。</p>
+                ) : <>
+                  <label>試合形式</label>
+                  <select value={matchType} onChange={event => setMatchType(event.target.value as 'singles' | 'doubles')} style={inputStyle}>
+                    <option value="singles">シングルス</option>
+                    <option value="doubles" disabled={participants.length < 4}>ダブルス（2対2）</option>
+                  </select>
+                  {matchType === 'singles' ? <>
                     <label>プレイヤーA</label>
-                    <select
-                      value={playerAId}
-                      onChange={event => {
-                        setPlayerAId(event.target.value);
-                        if (event.target.value === playerBId) {
-                          setPlayerBId('');
-                        }
-                      }}
-                      style={inputStyle}
-                    >
+                    <select value={playerAId} onChange={event => { setPlayerAId(event.target.value); if (event.target.value === playerBId) setPlayerBId(''); }} style={inputStyle}>
                       <option value="">選択してください</option>
-                      {participants.map(player => (
-                        <option key={player.id} value={player.id}>
-                          {player.name}
-                        </option>
-                      ))}
+                      {participants.map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
                     </select>
-
                     <label>プレイヤーB</label>
-                    <select
-                      value={playerBId}
-                      onChange={event => {
-                        setPlayerBId(event.target.value);
-                        if (event.target.value === playerAId) {
-                          setPlayerAId('');
-                        }
-                      }}
-                      style={inputStyle}
-                    >
+                    <select value={playerBId} onChange={event => setPlayerBId(event.target.value === playerAId ? '' : event.target.value)} style={inputStyle}>
                       <option value="">選択してください</option>
-                      {participants
-                        .filter(player => player.id !== playerAId)
-                        .map(player => (
-                          <option key={player.id} value={player.id}>
-                            {player.name}
-                          </option>
-                        ))}
+                      {participants.filter(player => player.id !== playerAId).map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
                     </select>
-
+                  </> : <>
+                    {[{label:'チームA・1人目', values:teamAIds, setter:setTeamAIds, index:0},{label:'チームA・2人目', values:teamAIds, setter:setTeamAIds, index:1},{label:'チームB・1人目', values:teamBIds, setter:setTeamBIds, index:0},{label:'チームB・2人目', values:teamBIds, setter:setTeamBIds, index:1}].map(item => (
+                      <div key={item.label}>
+                        <label>{item.label}</label>
+                        <select value={item.values[item.index]} onChange={event => item.setter(current => current.map((value,i) => i === item.index ? event.target.value : value))} style={inputStyle}>
+                          <option value="">選択してください</option>
+                          {participants.filter(player => !selectedDoublesIds.includes(player.id) || item.values[item.index] === player.id).map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
+                        </select>
+                      </div>
+                    ))}
+                  </>}
                     <label>使用台</label>
                     <select
                       value={boardNumber}
@@ -1447,64 +1381,30 @@ export default function App() {
                           style={inputStyle}
                         >
                           <option value="">選択してください</option>
-                          {playerAId && (
-                            <option value={playerAId}>
-                              {selectedPlayerA?.name || 'A'}
-                            </option>
-                          )}
-                          {playerBId && (
-                            <option value={playerBId}>
-                              {selectedPlayerB?.name || 'B'}
-                            </option>
-                          )}
+                          {matchType === 'singles' ? <>
+                            {playerAId && <option value={playerAId}>{selectedPlayerA?.name || 'A'}</option>}
+                            {playerBId && <option value={playerBId}>{selectedPlayerB?.name || 'B'}</option>}
+                          </> : <>
+                            <option value="A">チームA（{selectedTeamA.map(p => p.name).join('・') || '未選択'}）</option>
+                            <option value="B">チームB（{selectedTeamB.map(p => p.name).join('・') || '未選択'}）</option>
+                          </>}
                         </select>
 
-                        <p style={{
-                          fontSize: 13,
-                          fontWeight: 'bold',
-                        }}>
-                          スタッツ（任意入力）
-                        </p>
-
-                        <label>
-                          {selectedPlayerA?.name || 'プレイヤーA'}
-                          {leg.gameType === 'Cricket'
-                            ? ' MPR'
-                            : leg.gameType === 'Count Up'
-                              ? ' スタッツ'
-                              : ' 01スタッツ'}
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={leg.playerAStat}
-                          onChange={event =>
-                            updateLeg(index, 'playerAStat', event.target.value)
-                          }
-                          placeholder="未入力可"
-                          style={inputStyle}
-                        />
-
-                        <label>
-                          {selectedPlayerB?.name || 'プレイヤーB'}
-                          {leg.gameType === 'Cricket'
-                            ? ' MPR'
-                            : leg.gameType === 'Count Up'
-                              ? ' スタッツ'
-                              : ' 01スタッツ'}
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={leg.playerBStat}
-                          onChange={event =>
-                            updateLeg(index, 'playerBStat', event.target.value)
-                          }
-                          placeholder="未入力可"
-                          style={inputStyle}
-                        />
+                        <p style={{ fontSize: 13, fontWeight: 'bold' }}>スタッツ（任意入力・個人別）</p>
+                        {(matchType === 'singles'
+                          ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
+                          : [...selectedTeamA, ...selectedTeamB]
+                        ).map(player => <div key={player.id}>
+                          <label>{player.name}{leg.gameType === 'Cricket' ? ' MPR' : leg.gameType === 'Count Up' ? ' スタッツ' : ' 01スタッツ'}</label>
+                          <input type="number" min="0" step="0.01"
+                            value={matchType === 'singles'
+                              ? (player.id === playerAId ? leg.playerAStat : leg.playerBStat)
+                              : (leg.playerStats?.[player.id] || '')}
+                            onChange={event => matchType === 'singles'
+                              ? updateLeg(index, player.id === playerAId ? 'playerAStat' : 'playerBStat', event.target.value)
+                              : updatePlayerLegStat(index, player.id, event.target.value)}
+                            placeholder="未入力可" style={inputStyle} />
+                        </div>)}
                       </div>
                     ))}
 
@@ -1525,8 +1425,7 @@ export default function App() {
                         {matchStatus}
                       </p>
                     )}
-                  </>
-                )}
+                  </>}
               </section>
 
               <section style={{
@@ -1561,8 +1460,11 @@ export default function App() {
                       padding: '12px 0',
                     }}>
                       <strong>
-                        {match.playerAName} vs {match.playerBName}
+                        {match.matchType === 'doubles'
+                          ? `${safeJsonArray(match.teamANamesJson).join('・')} vs ${safeJsonArray(match.teamBNamesJson).join('・')}`
+                          : `${match.playerAName} vs ${match.playerBName}`}
                       </strong>
+                      {match.matchType === 'doubles' && <div style={{fontSize:12,color:'#666'}}>ダブルス（各選手のスタッツを個別集計）</div>}
 
                       <p style={{
                         margin: '6px 0',
@@ -1596,11 +1498,16 @@ export default function App() {
                             : <>
                                 第{number}レッグ：
                                 {String(match[`leg${number}Game`] || '')} ／
-                                {match[`leg${number}WinnerId`] === match.playerAId
-                                  ? match.playerAName
-                                  : match[`leg${number}WinnerId`] === match.playerBId
-                                    ? match.playerBName
-                                    : '勝者未設定'}
+                                {match.matchType === 'doubles'
+                                  ? match[`leg${number}WinnerId`] === 'A'
+                                    ? `チームA（${safeJsonArray(match.teamANamesJson).join('・')}）`
+                                    : match[`leg${number}WinnerId`] === 'B'
+                                      ? `チームB（${safeJsonArray(match.teamBNamesJson).join('・')}）`
+                                      : '勝者未設定'
+                                  : match[`leg${number}WinnerId`] === match.playerAId
+                                    ? match.playerAName
+                                    : match[`leg${number}WinnerId`] === match.playerBId
+                                      ? match.playerBName : '勝者未設定'}
                               </>}
                         </p>
                       ))}
