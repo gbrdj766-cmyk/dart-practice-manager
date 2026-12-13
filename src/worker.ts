@@ -288,6 +288,8 @@ async function verifyMeetingAccess(
   return null;
 }
 
+const MATCH_AWARDS = new Set(['LOW TON', 'HIGT TON', 'HIGH OUT', 'HAT TRICK', '3 IN A BED', 'TON 80', '3 IN THE BLACK', 'WHIT HORSE']);
+
 async function handleMeetings(request: Request, env: Env): Promise<Response> {
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
@@ -318,6 +320,7 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
         id: documentId(doc),
         title: data.title,
         createdAt: data.createdAt,
+        selectedAwardsJson: data.selectedAwardsJson || '[]',
       };
     }).sort((a, b) =>
       String(b.createdAt).localeCompare(String(a.createdAt))
@@ -327,11 +330,16 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
   }
 
   if (request.method === 'POST') {
-    const body = await request.json() as { title?: string };
+    const body = await request.json() as { title?: string; selectedAwards?: string[] };
     const title = body.title?.trim();
 
     if (!title || title.length > 80) {
       return json({ error: 'INVALID_TITLE' }, 400);
+    }
+
+    const selectedAwards = body.selectedAwards || [];
+    if (!Array.isArray(selectedAwards) || selectedAwards.some(award => !MATCH_AWARDS.has(award)) || new Set(selectedAwards).size !== selectedAwards.length) {
+      return json({ error: 'INVALID_SELECTED_AWARDS' }, 400);
     }
 
     const id = crypto.randomUUID();
@@ -351,7 +359,8 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
             participantCodeHash: await hashValue(participantCode),
             adminCodeHash: await hashValue(adminCode),
             participantCount: 0,
-          }),
+            selectedAwardsJson: JSON.stringify(selectedAwards),
+                      }),
         }),
       }
     );
@@ -363,6 +372,7 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
         id,
         title,
         createdAt: new Date().toLocaleDateString('ja-JP'),
+        selectedAwardsJson: JSON.stringify(selectedAwards),
       },
       participantCode,
       adminCode,
@@ -473,7 +483,6 @@ async function handleAdminCheck(
 }
 
 const MATCH_GAMES = new Set(['501', '701', 'Cricket', 'Count Up']);
-const MATCH_AWARDS = new Set(['LOW TON', 'HIGT TON', 'HIGH OUT', 'HAT TRICK', '3 IN A BED', 'TON 80', '3 IN THE BLACK', 'WHIT HORSE']);
 
 async function handleMatches(
   request: Request,
@@ -509,7 +518,6 @@ async function handleMatches(
       playerAId?: string; playerBId?: string;
       teamAIds?: string[]; teamBIds?: string[];
       boardNumber?: number | null; handicap?: boolean;
-      selectedAwards?: string[];
       legs?: Array<{
         gameType?: string; winnerId?: string | null;
         playerAStat?: number | null; playerBStat?: number | null;
@@ -530,9 +538,10 @@ async function handleMatches(
     if (body.boardNumber != null && (!Number.isInteger(body.boardNumber) || body.boardNumber < 1 || body.boardNumber > 5)) {
       return json({ error: 'INVALID_BOARD_NUMBER' }, 400);
     }
-    const selectedAwards = body.selectedAwards || [];
-    if (!Array.isArray(selectedAwards) || selectedAwards.some(award => !MATCH_AWARDS.has(award)) || new Set(selectedAwards).size !== selectedAwards.length) {
-      return json({ error: 'INVALID_SELECTED_AWARDS' }, 400);
+    let selectedAwards: string[] = [];
+    try { selectedAwards = JSON.parse(String(meeting.selectedAwardsJson || '[]')); } catch { selectedAwards = []; }
+    if (!Array.isArray(selectedAwards) || selectedAwards.some(award => !MATCH_AWARDS.has(award))) {
+      return json({ error: 'INVALID_MEETING_AWARDS' }, 400);
     }
     const participantDocs = await listCollection(token, `/meetings/${encodeURIComponent(meetingId)}/participants`);
     const participants: Array<Record<string, unknown> & { id: string }> = participantDocs.map(doc => ({ id: documentId(doc), ...readFields(doc) }));
@@ -579,7 +588,6 @@ async function handleMatches(
       teamBIdsJson: JSON.stringify(teamBIds), teamBNamesJson: JSON.stringify(teamBNames),
       handicap: !!body.handicap, completed: aWins >= 2 || bWins >= 2,
       aLegWins: aWins, bLegWins: bWins, createdAt: now, updatedAt: now,
-      selectedAwardsJson: JSON.stringify(selectedAwards),
     };
     if (body.boardNumber != null) data.boardNumber = body.boardNumber;
     legs.forEach((leg, index) => {
@@ -623,7 +631,7 @@ async function handleMatches(
     const allIds = [...teamA, ...teamB].filter(Boolean);
     if (Object.keys(records).some(id => !allIds.includes(id))) return json({ error: 'PLAYER_NOT_IN_MATCH' }, 400);
     let selectedAwards: string[] = [];
-    try { selectedAwards = JSON.parse(String(current.selectedAwardsJson || '[]')); } catch { selectedAwards = []; }
+    try { selectedAwards = JSON.parse(String(meeting.selectedAwardsJson || current.selectedAwardsJson || '[]')); } catch { selectedAwards = []; }
     const update: Record<string, unknown> = {};
     for (const n of [1, 2, 3]) {
       let parsedStats: Record<string, unknown> = {};

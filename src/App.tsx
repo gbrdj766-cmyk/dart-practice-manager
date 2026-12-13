@@ -7,6 +7,7 @@ type Meeting = {
   title: string;
   createdAt: string;
   ownerUid?: string;
+  selectedAwardsJson?: string;
 };
 
 type Participant = {
@@ -158,6 +159,7 @@ function clearAccess(meetingId: string, type: AccessType) {
 export default function App() {
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [title, setTitle] = useState('');
+  const [createAwardOptions, setCreateAwardOptions] = useState<string[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [authStatus, setAuthStatus] = useState('認証を確認しています...');
   const [authError, setAuthError] = useState('');
@@ -311,7 +313,7 @@ export default function App() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ title: name }),
+        body: JSON.stringify({ title: name, selectedAwards: createAwardOptions }),
       });
 
       const result = await response.json() as {
@@ -341,6 +343,7 @@ export default function App() {
       });
 
       setTitle('');
+      setCreateAwardOptions([]);
       setShowCreate(false);
     } catch (error) {
       setAuthError(
@@ -680,7 +683,6 @@ export default function App() {
             teamBIds: selectedB,
             boardNumber: boardNumber ? Number(boardNumber) : null,
             handicap,
-            selectedAwards: selectedAwardOptions,
             legs: legs.map((leg, index) => ({
               gameType: leg.gameType,
               winnerId: index === 2 && firstTwoSameWinner ? '' : leg.winnerId,
@@ -956,6 +958,7 @@ export default function App() {
 
   function openMeeting(meeting: Meeting) {
     setSelectedMeeting(meeting);
+    try { setSelectedAwardOptions(JSON.parse(meeting.selectedAwardsJson || '[]')); } catch { setSelectedAwardOptions([]); }
     setParticipantCode(readAccess(meeting.id, 'participant'));
     setAdminCode(readAccess(meeting.id, 'admin'));
     setParticipantName('');
@@ -1241,6 +1244,13 @@ export default function App() {
               maxLength={80}
               style={inputStyle}
             />
+            <details style={{ marginBottom: 14 }}>
+              <summary style={{ fontSize: 14, fontWeight: 'bold' }}>大会全体で集計するアワードを設定（任意）</summary>
+              <p style={{ fontSize: 12, color: '#666' }}>選択したアワードは、この大会のすべての試合で共通になります。初期状態はすべて集計対象外です。</p>
+              {awardOptions.map(award => <label key={award} style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
+                <input type="checkbox" checked={createAwardOptions.includes(award)} onChange={() => setCreateAwardOptions(current => current.includes(award) ? current.filter(item => item !== award) : [...current, award])} />{award}
+              </label>)}
+            </details>
             <button
               onClick={createMeeting}
               disabled={saving || !idToken}
@@ -1499,13 +1509,12 @@ export default function App() {
                       ハンデあり（参考記録）
                     </label>
 
-                    <details style={{ marginBottom: 14 }}>
-                      <summary style={{ fontSize: 13, fontWeight: 'bold' }}>この試合で集計するアワード（初期状態：すべて対象外）</summary>
-                      <p style={{ fontSize: 12, color: '#666' }}>試合作成者が対象項目を選びます。選択した項目だけ、各レッグで選手ごとの回数を入力できます。対象項目は試合作成後に変更できません。</p>
-                      {awardOptions.map(award => <label key={award} style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
-                        <input type="checkbox" checked={selectedAwardOptions.includes(award)} onChange={() => toggleSelectedAward(award)} />{award}
-                      </label>)}
-                    </details>
+                    <div style={{ marginBottom: 14, padding: 10, background: '#f4f5f7', borderRadius: 8 }}>
+                      <strong style={{ fontSize: 13 }}>大会で設定された集計アワード</strong>
+                      <p style={{ fontSize: 12, color: '#666', margin: '5px 0' }}>
+                        {selectedAwardOptions.length ? selectedAwardOptions.join('、') : 'この大会ではアワードを集計しません。'}
+                      </p>
+                    </div>
 
                     {legs.map((leg, index) => (
                       index === 2 &&
@@ -1705,9 +1714,9 @@ export default function App() {
                                 <strong>第{n}レッグ・{String(match[`leg${n}Game`])}</strong>
                                 <label>{String(match[`leg${n}Game`]) === 'Cricket' ? 'MPR' : 'スタッツ'}</label>
                                 <input type="number" min="0" step="0.01" value={draft.stats[playerId]?.[String(n)] || ''} onChange={event => updateRecordStat(match.id, playerId, String(n), event.target.value)} placeholder="未入力可" style={inputStyle} />
-                                {safeJsonArray(match.selectedAwardsJson).length > 0 && <>
+                                {(selectedAwardOptions.length > 0 ? selectedAwardOptions : safeJsonArray(match.selectedAwardsJson)).length > 0 && <>
                                   <p style={{ fontSize: 13, fontWeight: 'bold' }}>アワード回数</p>
-                                  {safeJsonArray(match.selectedAwardsJson).map(award => <div key={award} style={{ marginTop: 6 }}>
+                                  {(selectedAwardOptions.length > 0 ? selectedAwardOptions : safeJsonArray(match.selectedAwardsJson)).map(award => <div key={award} style={{ marginTop: 6 }}>
                                     <label>{award}</label>
                                     <input type="number" min="0" step="1" value={draft.awards[playerId]?.[String(n)]?.[award] || ''} onChange={event => updateRecordAward(match.id, playerId, String(n), award, event.target.value)} placeholder="0" style={inputStyle} />
                                   </div>)}
