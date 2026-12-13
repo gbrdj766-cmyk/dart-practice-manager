@@ -473,7 +473,7 @@ async function handleAdminCheck(
 }
 
 const MATCH_GAMES = new Set(['501', '701', 'Cricket', 'Count Up']);
-const MATCH_AWARDS = new Set(['TON80', 'Hat Trick', 'White Horse', '3 IN A BED', '3 IN A BLACK', 'LOW TON', 'HIGH TON', '3連勝']);
+const MATCH_AWARDS = new Set(['LOW TON', 'HIGT TON', 'HIGH OUT', 'HAT TRICK', '3 IN A BED', 'TON 80', '3 IN THE BLACK', 'WHIT HORSE']);
 
 async function handleMatches(
   request: Request,
@@ -496,23 +496,10 @@ async function handleMatches(
   if (request.method === 'GET') {
     const response = await firestoreRequest(token, path);
     if (!response.ok) return json({ error: 'MATCH_LIST_FAILED' }, 500);
-
-    const result = await response.json() as {
-      documents?: FirestoreDocument[];
-    };
-
+    const result = await response.json() as { documents?: FirestoreDocument[] };
     const matches: Array<Record<string, unknown> & { id: string }> =
-      (result.documents || []).map(doc => ({
-        id: documentId(doc),
-        ...readFields(doc),
-      }));
-
-    matches.sort((a, b) =>
-      String(b.updatedAt || b.createdAt || '').localeCompare(
-        String(a.updatedAt || a.createdAt || '')
-      )
-    );
-
+      (result.documents || []).map(doc => ({ id: documentId(doc), ...readFields(doc) }));
+    matches.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
     return json({ matches });
   }
 
@@ -522,12 +509,13 @@ async function handleMatches(
       playerAId?: string; playerBId?: string;
       teamAIds?: string[]; teamBIds?: string[];
       boardNumber?: number | null; handicap?: boolean;
+      selectedAwards?: string[];
       legs?: Array<{
         gameType?: string; winnerId?: string | null;
         playerAStat?: number | null; playerBStat?: number | null;
         playerStats?: Record<string, number | null>;
+        playerAwards?: Record<string, Record<string, number>>;
       }>;
-      awardsByPlayer?: Record<string, string[]>;
     };
     const matchType = body.matchType === 'doubles' ? 'doubles' : 'singles';
     const teamAIds = matchType === 'doubles' ? (body.teamAIds || []) : [body.playerAId || ''];
@@ -542,6 +530,10 @@ async function handleMatches(
     if (body.boardNumber != null && (!Number.isInteger(body.boardNumber) || body.boardNumber < 1 || body.boardNumber > 5)) {
       return json({ error: 'INVALID_BOARD_NUMBER' }, 400);
     }
+    const selectedAwards = body.selectedAwards || [];
+    if (!Array.isArray(selectedAwards) || selectedAwards.some(award => !MATCH_AWARDS.has(award)) || new Set(selectedAwards).size !== selectedAwards.length) {
+      return json({ error: 'INVALID_SELECTED_AWARDS' }, 400);
+    }
     const participantDocs = await listCollection(token, `/meetings/${encodeURIComponent(meetingId)}/participants`);
     const participants: Array<Record<string, unknown> & { id: string }> = participantDocs.map(doc => ({ id: documentId(doc), ...readFields(doc) }));
     const selected = allIds.map(id => participants.find(player => player.id === id));
@@ -553,7 +545,9 @@ async function handleMatches(
     const legs = body.legs.map(leg => {
       if (!leg || !MATCH_GAMES.has(String(leg.gameType))) throw new Error('INVALID_GAME_TYPE');
       const winnerId = leg.winnerId || '';
-      const validWinner = matchType === 'doubles' ? (winnerId === 'A' || winnerId === 'B') : (winnerId === teamAIds[0] || winnerId === teamBIds[0]);
+      const validWinner = matchType === 'doubles'
+        ? (winnerId === 'A' || winnerId === 'B')
+        : (winnerId === teamAIds[0] || winnerId === teamBIds[0]);
       if (winnerId && !validWinner) throw new Error('INVALID_LEG_WINNER');
       if (matchType === 'doubles') {
         for (const [id, stat] of Object.entries(leg.playerStats || {})) {
@@ -564,18 +558,19 @@ async function handleMatches(
           if (stat != null && (typeof stat !== 'number' || !Number.isFinite(stat) || stat < 0)) throw new Error('INVALID_STAT');
         }
       }
+      const playerAwards = leg.playerAwards || {};
+      for (const [playerId, counts] of Object.entries(playerAwards)) {
+        if (!allIds.includes(playerId) || !counts || typeof counts !== 'object') throw new Error('INVALID_AWARD');
+        for (const [award, count] of Object.entries(counts)) {
+          if (!selectedAwards.includes(award) || !MATCH_AWARDS.has(award) || !Number.isInteger(count) || count < 0) throw new Error('INVALID_AWARD');
+        }
+      }
       if (winnerId === (matchType === 'doubles' ? 'A' : teamAIds[0])) aWins++;
       if (winnerId === (matchType === 'doubles' ? 'B' : teamBIds[0])) bWins++;
-      return { gameType: String(leg.gameType), winnerId, aStat: leg.playerAStat, bStat: leg.playerBStat, playerStats: leg.playerStats || {} };
+      return { gameType: String(leg.gameType), winnerId, aStat: leg.playerAStat, bStat: leg.playerBStat, playerStats: leg.playerStats || {}, playerAwards };
     });
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
-    const awardsByPlayer = body.awardsByPlayer || {};
-    for (const [playerId, awards] of Object.entries(awardsByPlayer)) {
-      if (!allIds.includes(playerId) || !Array.isArray(awards) || awards.some(award => !MATCH_AWARDS.has(award))) {
-        return json({ error: 'INVALID_AWARD' }, 400);
-      }
-    }
     const data: Record<string, unknown> = {
       matchType,
       playerAId: teamAIds[0], playerAName: teamANames[0],
@@ -584,7 +579,7 @@ async function handleMatches(
       teamBIdsJson: JSON.stringify(teamBIds), teamBNamesJson: JSON.stringify(teamBNames),
       handicap: !!body.handicap, completed: aWins >= 2 || bWins >= 2,
       aLegWins: aWins, bLegWins: bWins, createdAt: now, updatedAt: now,
-      awardsByPlayerJson: JSON.stringify(awardsByPlayer),
+      selectedAwardsJson: JSON.stringify(selectedAwards),
     };
     if (body.boardNumber != null) data.boardNumber = body.boardNumber;
     legs.forEach((leg, index) => {
@@ -595,6 +590,7 @@ async function handleMatches(
         ? { ...(leg.playerStats || {}) }
         : { [teamAIds[0]]: leg.aStat ?? null, [teamBIds[0]]: leg.bStat ?? null };
       data[`leg${number}PlayerStatsJson`] = JSON.stringify(playerStats);
+      data[`leg${number}PlayerAwardsJson`] = JSON.stringify(leg.playerAwards || {});
       if (matchType === 'singles') {
         if (leg.aStat != null) data[`leg${number}AStat`] = leg.aStat;
         if (leg.bStat != null) data[`leg${number}BStat`] = leg.bStat;
@@ -609,7 +605,10 @@ async function handleMatches(
 
   if (request.method === 'PATCH') {
     const body = await request.json() as {
-      playerRecords?: Record<string, { stats?: Record<string, number | null>; awards?: string[] }>;
+      playerRecords?: Record<string, {
+        stats?: Record<string, number | null>;
+        awards?: Record<string, Record<string, number | null>>;
+      }>;
     };
     const records = body.playerRecords || {};
     if (!matchId) return json({ error: 'MATCH_NOT_FOUND' }, 404);
@@ -623,37 +622,44 @@ async function handleMatches(
       ? JSON.parse(String(current.teamBIdsJson || '[]')) : [String(current.playerBId || '')];
     const allIds = [...teamA, ...teamB].filter(Boolean);
     if (Object.keys(records).some(id => !allIds.includes(id))) return json({ error: 'PLAYER_NOT_IN_MATCH' }, 400);
+    let selectedAwards: string[] = [];
+    try { selectedAwards = JSON.parse(String(current.selectedAwardsJson || '[]')); } catch { selectedAwards = []; }
     const update: Record<string, unknown> = {};
     for (const n of [1, 2, 3]) {
-      let parsed: Record<string, unknown> = {};
-      try { parsed = JSON.parse(String(current[`leg${n}PlayerStatsJson`] || '{}')); } catch { parsed = {}; }
+      let parsedStats: Record<string, unknown> = {};
+      try { parsedStats = JSON.parse(String(current[`leg${n}PlayerStatsJson`] || '{}')); } catch { parsedStats = {}; }
+      let parsedAwards: Record<string, Record<string, number>> = {};
+      try { parsedAwards = JSON.parse(String(current[`leg${n}PlayerAwardsJson`] || '{}')); } catch { parsedAwards = {}; }
       for (const [playerId, record] of Object.entries(records)) {
         const value = record?.stats?.[String(n)];
         if (value !== undefined) {
           if (value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)) return json({ error: 'INVALID_STAT' }, 400);
-          if (value === null) delete parsed[playerId]; else parsed[playerId] = value;
+          if (value === null) delete parsedStats[playerId]; else parsedStats[playerId] = value;
+        }
+        const awardValues = record?.awards?.[String(n)];
+        if (awardValues !== undefined) {
+          if (selectedAwards.length === 0 && Object.keys(awardValues).length > 0) return json({ error: 'AWARDS_NOT_ENABLED_FOR_MATCH' }, 400);
+          const playerCounts = { ...(parsedAwards[playerId] || {}) };
+          for (const [award, count] of Object.entries(awardValues)) {
+            if (!selectedAwards.includes(award) || !MATCH_AWARDS.has(award)) return json({ error: 'INVALID_AWARD' }, 400);
+            if (count !== null && (!Number.isInteger(count) || count < 0)) return json({ error: 'INVALID_AWARD_COUNT' }, 400);
+            if (count === null || count === 0) delete playerCounts[award];
+            else playerCounts[award] = count;
+          }
+          parsedAwards[playerId] = playerCounts;
         }
       }
-      update[`leg${n}PlayerStatsJson`] = JSON.stringify(parsed);
+      update[`leg${n}PlayerStatsJson`] = JSON.stringify(parsedStats);
+      update[`leg${n}PlayerAwardsJson`] = JSON.stringify(parsedAwards);
       if (current.matchType !== 'doubles') {
         if (records[String(current.playerAId)]?.stats?.[String(n)] !== undefined) {
-          const value = records[String(current.playerAId)].stats![String(n)];
-          if (value === null) update[`leg${n}AStat`] = null; else update[`leg${n}AStat`] = value;
+          update[`leg${n}AStat`] = records[String(current.playerAId)].stats![String(n)];
         }
         if (records[String(current.playerBId)]?.stats?.[String(n)] !== undefined) {
-          const value = records[String(current.playerBId)].stats![String(n)];
-          if (value === null) update[`leg${n}BStat`] = null; else update[`leg${n}BStat`] = value;
+          update[`leg${n}BStat`] = records[String(current.playerBId)].stats![String(n)];
         }
       }
     }
-    let awards: Record<string, unknown> = {};
-    try { awards = JSON.parse(String(current.awardsByPlayerJson || '{}')); } catch { awards = {}; }
-    for (const [playerId, record] of Object.entries(records)) {
-      const selected = record?.awards || [];
-      if (!Array.isArray(selected) || selected.some(award => !MATCH_AWARDS.has(award))) return json({ error: 'INVALID_AWARD' }, 400);
-      awards[playerId] = selected;
-    }
-    update.awardsByPlayerJson = JSON.stringify(awards);
     update.updatedAt = new Date().toISOString();
     const mask = Object.keys(update).map(key => `updateMask.fieldPaths=${encodeURIComponent(key)}`).join('&');
     const saved = await firestoreRequest(token, `${actualPath}?${mask}`, {
