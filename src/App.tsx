@@ -1442,180 +1442,167 @@ export default function App() {
               </section>
 
               <section style={{
-                border: '1px solid #bbb',
-                padding: 15,
-                borderRadius: 10,
+                border: '1px solid #d8dee8',
+                padding: 14,
+                borderRadius: 14,
                 marginBottom: 20,
+                background: '#fff',
+                boxShadow: '0 2px 8px rgba(20, 35, 60, 0.05)',
               }}>
-                <h3 style={{ marginTop: 0 }}>試合記録</h3>
-                <p style={{ color: '#666', fontSize: 13 }}>
-                  2勝先取の3レッグ制です。2連勝した場合、第3レッグは行いません。スタッツは個人ごとに入力し、未入力は集計対象外です。
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+                  <h3 style={{ margin: 0, fontSize: 19 }}>試合を登録</h3>
+                  <span style={{ fontSize: 11, color: '#526174', background: '#edf2f8', padding: '5px 9px', borderRadius: 20 }}>2勝先取・最大3レグ</span>
+                </div>
+                <p style={{ color: '#687386', fontSize: 12, lineHeight: 1.6, margin: '5px 0 16px' }}>
+                  対戦相手と各レグの結果を入力してください。スタッツ・アワードは任意で、試合後にも入力できます。
                 </p>
                 {participants.length < 2 ? (
                   <p style={{ color: '#b3261e' }}>試合を登録するには、参加者を2人以上登録してください。</p>
                 ) : <>
-                  <label>試合形式</label>
-                  <select value={matchType} onChange={event => setMatchType(event.target.value as 'singles' | 'doubles')} style={inputStyle}>
-                    <option value="singles">シングルス</option>
-                    <option value="doubles" disabled={participants.length < 4}>ダブルス（2対2）</option>
-                  </select>
-                  {matchType === 'singles' ? <>
-                    <label>プレイヤーA</label>
-                    <select value={playerAId} onChange={event => { setPlayerAId(event.target.value); if (event.target.value === playerBId) setPlayerBId(''); }} style={inputStyle}>
-                      <option value="">選択してください</option>
-                      {participants.map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
-                    </select>
-                    <label>プレイヤーB</label>
-                    <select value={playerBId} onChange={event => setPlayerBId(event.target.value === playerAId ? '' : event.target.value)} style={inputStyle}>
-                      <option value="">選択してください</option>
-                      {participants.filter(player => player.id !== playerAId).map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
-                    </select>
-                  </> : <>
-                    {[{label:'チームA・1人目', values:teamAIds, setter:setTeamAIds, index:0},{label:'チームA・2人目', values:teamAIds, setter:setTeamAIds, index:1},{label:'チームB・1人目', values:teamBIds, setter:setTeamBIds, index:0},{label:'チームB・2人目', values:teamBIds, setter:setTeamBIds, index:1}].map(item => (
-                      <div key={item.label}>
-                        <label>{item.label}</label>
-                        <select value={item.values[item.index]} onChange={event => item.setter(current => current.map((value,i) => i === item.index ? event.target.value : value))} style={inputStyle}>
-                          <option value="">選択してください</option>
-                          {participants.filter(player => !selectedDoublesIds.includes(player.id) || item.values[item.index] === player.id).map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
-                        </select>
-                      </div>
-                    ))}
-                  </>}
-                    <label>使用台</label>
-                    <select
-                      value={boardNumber}
-                      onChange={event => setBoardNumber(event.target.value)}
-                      style={inputStyle}
-                    >
-                      <option value="">未指定</option>
-                      {[1, 2, 3, 4, 5].map(number => (
-                        <option key={number} value={number}>
-                          {number}番台
-                        </option>
+                  <div style={{ marginBottom: 16 }}>
+                    <label style={{ display: 'block', fontSize: 13, fontWeight: 700, marginBottom: 7 }}>① 試合形式</label>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                      {([{ value: 'singles', label: 'シングルス' }, { value: 'doubles', label: 'ダブルス（2対2）' }] as const).map(option => (
+                        <button
+                          type="button"
+                          key={option.value}
+                          disabled={option.value === 'doubles' && participants.length < 4}
+                          onClick={() => setMatchType(option.value)}
+                          style={{
+                            width: '100%', padding: '12px 8px', borderRadius: 9,
+                            border: matchType === option.value ? '2px solid #1769aa' : '1px solid #cbd3df',
+                            background: matchType === option.value ? '#eaf3fb' : '#fff',
+                            color: matchType === option.value ? '#14558b' : '#344054',
+                            fontSize: 14, fontWeight: matchType === option.value ? 700 : 500,
+                            opacity: option.value === 'doubles' && participants.length < 4 ? 0.45 : 1,
+                          }}
+                        >{option.label}</button>
                       ))}
-                    </select>
+                    </div>
+                  </div>
 
-                    <label style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      margin: '8px 0 18px',
-                    }}>
-                      <input
-                        type="checkbox"
-                        checked={handicap}
-                        onChange={event => setHandicap(event.target.checked)}
-                      />
+                  <div style={{ background: '#f6f8fb', border: '1px solid #e4e9f0', borderRadius: 11, padding: 12, marginBottom: 14 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>② 対戦選手</div>
+                    {matchType === 'singles' ? <>
+                      <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>プレイヤー A</label>
+                      <select value={playerAId} onChange={event => { setPlayerAId(event.target.value); if (event.target.value === playerBId) setPlayerBId(''); }} style={{ ...inputStyle, marginBottom: 12, background: '#fff' }}>
+                        <option value="">選手を選択してください</option>
+                        {participants.map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
+                      </select>
+                      <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>プレイヤー B</label>
+                      <select value={playerBId} onChange={event => setPlayerBId(event.target.value === playerAId ? '' : event.target.value)} style={{ ...inputStyle, marginBottom: 0, background: '#fff' }}>
+                        <option value="">選手を選択してください</option>
+                        {participants.filter(player => player.id !== playerAId).map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
+                      </select>
+                    </> : <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 10px' }}>
+                      {[{label:'チームA・1人目', values:teamAIds, setter:setTeamAIds, index:0},{label:'チームA・2人目', values:teamAIds, setter:setTeamAIds, index:1},{label:'チームB・1人目', values:teamBIds, setter:setTeamBIds, index:0},{label:'チームB・2人目', values:teamBIds, setter:setTeamBIds, index:1}].map(item => (
+                        <div key={item.label}>
+                          <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>{item.label}</label>
+                          <select value={item.values[item.index]} onChange={event => item.setter(current => current.map((value,i) => i === item.index ? event.target.value : value))} style={{ ...inputStyle, background: '#fff' }}>
+                            <option value="">選手を選択</option>
+                            {participants.filter(player => !selectedDoublesIds.includes(player.id) || item.values[item.index] === player.id).map(player => <option key={player.id} value={player.id}>{player.name}</option>)}
+                          </select>
+                        </div>
+                      ))}
+                    </div>}
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, alignItems: 'end', marginBottom: 14 }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>使用台</label>
+                      <select value={boardNumber} onChange={event => setBoardNumber(event.target.value)} style={{ ...inputStyle, marginBottom: 0 }}>
+                        <option value="">未指定</option>
+                        {[1, 2, 3, 4, 5].map(number => <option key={number} value={number}>{number}番台</option>)}
+                      </select>
+                    </div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 7, minHeight: 44, fontSize: 12, color: '#596579', margin: 0 }}>
+                      <input type="checkbox" checked={handicap} onChange={event => setHandicap(event.target.checked)} />
                       ハンデあり（参考記録）
                     </label>
+                  </div>
 
-                    <div style={{ marginBottom: 14, padding: 10, background: '#f4f5f7', borderRadius: 8 }}>
-                      <strong style={{ fontSize: 13 }}>大会で設定された集計アワード</strong>
-                      <p style={{ fontSize: 12, color: '#666', margin: '5px 0' }}>
-                        {selectedAwardOptions.length ? selectedAwardOptions.join('、') : 'この大会ではアワードを集計しません。'}
-                      </p>
-                    </div>
+                  <div style={{ background: '#f6f8fb', border: '1px solid #e4e9f0', borderRadius: 11, padding: 11, marginBottom: 14 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>大会で設定された集計アワード</div>
+                    <p style={{ fontSize: 12, color: '#687386', margin: '5px 0 0', lineHeight: 1.5 }}>
+                      {selectedAwardOptions.length ? selectedAwardOptions.join(' ・ ') : 'この大会ではアワードを集計しません。'}
+                    </p>
+                  </div>
 
-                    {legs.map((leg, index) => (
-                      index === 2 &&
-                      Boolean(legs[0]?.winnerId) &&
-                      legs[0].winnerId === legs[1]?.winnerId
-                        ? null
-                        : <div key={index} style={{
-                        border: '1px solid #ddd',
-                        borderRadius: 8,
-                        padding: 12,
-                        marginBottom: 12,
+                  <div style={{ fontSize: 13, fontWeight: 700, margin: '18px 0 9px' }}>③ レグ結果</div>
+                  {legs.map((leg, index) => (
+                    index === 2 && Boolean(legs[0]?.winnerId) && legs[0].winnerId === legs[1]?.winnerId
+                      ? null
+                      : <div key={index} style={{
+                        border: '1px solid #dce3ec', borderRadius: 12, padding: 12,
+                        marginBottom: 11, background: '#fff',
                       }}>
-                        <h4 style={{ marginTop: 0 }}>
-                          第{index + 1}レッグ
-                        </h4>
-
-                        <label>ゲーム種別</label>
-                        <select
-                          value={leg.gameType}
-                          onChange={event =>
-                            updateLeg(index, 'gameType', event.target.value)
-                          }
-                          style={inputStyle}
-                        >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                          <strong style={{ fontSize: 15 }}>LEG {index + 1}</strong>
+                          <span style={{ fontSize: 11, color: '#687386', background: '#f0f3f7', padding: '4px 8px', borderRadius: 20 }}>ゲーム・勝者を選択</span>
+                        </div>
+                        <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>ゲーム種別</label>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 5, marginBottom: 12 }}>
                           {games.map(game => (
-                            <option key={game} value={game}>
-                              {game}
-                            </option>
+                            <button type="button" key={game} onClick={() => updateLeg(index, 'gameType', game)} style={{
+                              padding: '10px 2px', borderRadius: 8,
+                              border: leg.gameType === game ? '2px solid #1769aa' : '1px solid #cbd3df',
+                              background: leg.gameType === game ? '#eaf3fb' : '#fff',
+                              color: leg.gameType === game ? '#14558b' : '#344054',
+                              fontSize: 12, fontWeight: leg.gameType === game ? 700 : 500,
+                            }}>{game}</button>
                           ))}
-                        </select>
-
-                        <label>勝者</label>
-                        <select
-                          value={leg.winnerId}
-                          onChange={event =>
-                            updateLeg(index, 'winnerId', event.target.value)
-                          }
-                          style={inputStyle}
-                        >
-                          <option value="">選択してください</option>
-                          {matchType === 'singles' ? <>
-                            {playerAId && <option value={playerAId}>{selectedPlayerA?.name || 'A'}</option>}
-                            {playerBId && <option value={playerBId}>{selectedPlayerB?.name || 'B'}</option>}
-                          </> : <>
-                            <option value="A">チームA（{selectedTeamA.map(p => p.name).join('・') || '未選択'}）</option>
-                            <option value="B">チームB（{selectedTeamB.map(p => p.name).join('・') || '未選択'}）</option>
-                          </>}
-                        </select>
-
-                        <details style={{ marginTop: 8 }}>
-                          <summary style={{ fontSize: 13, fontWeight: 'bold' }}>スタッツ入力（任意・後から入力可）</summary>
-                        {(matchType === 'singles'
-                          ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
-                          : [...selectedTeamA, ...selectedTeamB]
-                        ).map(player => <div key={player.id}>
-                          <label>{player.name}{leg.gameType === 'Cricket' ? ' MPR' : leg.gameType === 'Count Up' ? ' スタッツ' : ' 01スタッツ'}</label>
-                          <input type="number" min="0" step="0.01"
-                            value={matchType === 'singles'
-                              ? (player.id === playerAId ? leg.playerAStat : leg.playerBStat)
-                              : (leg.playerStats?.[player.id] || '')}
-                            onChange={event => matchType === 'singles'
-                              ? updateLeg(index, player.id === playerAId ? 'playerAStat' : 'playerBStat', event.target.value)
-                              : updatePlayerLegStat(index, player.id, event.target.value)}
-                            placeholder="未入力可" style={inputStyle} />
-                        </div>)}
-                        </details>
-                        {selectedAwardOptions.length > 0 && <details style={{ marginTop: 8 }}>
-                          <summary style={{ fontSize: 13, fontWeight: 'bold' }}>アワード回数入力（任意）</summary>
+                        </div>
+                        <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>勝者</label>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                           {(matchType === 'singles'
-                            ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
-                            : [...selectedTeamA, ...selectedTeamB]
-                          ).map(player => <div key={player.id} style={{ marginTop: 8, padding: 8, background: '#f7f7f7', borderRadius: 8 }}>
-                            <strong>{player.name}</strong>
-                            {selectedAwardOptions.map(award => <div key={award} style={{ marginTop: 6 }}>
-                              <label>{award}</label>
-                              <input type="number" min="0" step="1" value={newMatchAwards[String(index + 1)]?.[player.id]?.[award] || ''} onChange={event => updateNewMatchAward(String(index + 1), player.id, award, event.target.value)} placeholder="0" style={inputStyle} />
+                            ? [{ id: playerAId, name: selectedPlayerA?.name || 'プレイヤーA' }, { id: playerBId, name: selectedPlayerB?.name || 'プレイヤーB' }].filter(player => player.id)
+                            : [{ id: 'A', name: `チームA${selectedTeamA.length ? `：${selectedTeamA.map(p => p.name).join('・')}` : ''}` }, { id: 'B', name: `チームB${selectedTeamB.length ? `：${selectedTeamB.map(p => p.name).join('・')}` : ''}` }]
+                          ).map(player => (
+                            <button type="button" key={player.id} onClick={() => updateLeg(index, 'winnerId', player.id)} style={{
+                              padding: '12px 7px', borderRadius: 9,
+                              border: leg.winnerId === player.id ? '2px solid #16803c' : '1px solid #cbd3df',
+                              background: leg.winnerId === player.id ? '#eaf6ee' : '#fff',
+                              color: leg.winnerId === player.id ? '#176b35' : '#344054',
+                              fontSize: 12, fontWeight: leg.winnerId === player.id ? 700 : 500,
+                            }}>{player.name}</button>
+                          ))}
+                        </div>
+
+                        <details style={{ marginTop: 12, borderTop: '1px solid #edf0f4', paddingTop: 9 }}>
+                          <summary style={{ fontSize: 13, fontWeight: 'bold', color: '#315a7d', padding: '4px 0' }}>＋ スタッツ入力（任意・後から入力可）</summary>
+                          <div style={{ paddingTop: 9 }}>
+                            {(matchType === 'singles'
+                              ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
+                              : [...selectedTeamA, ...selectedTeamB]
+                            ).map(player => <div key={player.id} style={{ marginBottom: 8 }}>
+                              <label style={{ display: 'block', fontSize: 12, marginBottom: 4 }}>{player.name}{leg.gameType === 'Cricket' ? ' MPR' : leg.gameType === 'Count Up' ? ' スタッツ' : ' 01スタッツ'}</label>
+                              <input type="number" min="0" step="0.01" value={matchType === 'singles' ? (player.id === playerAId ? leg.playerAStat : leg.playerBStat) : (leg.playerStats?.[player.id] || '')} onChange={event => matchType === 'singles' ? updateLeg(index, player.id === playerAId ? 'playerAStat' : 'playerBStat', event.target.value) : updatePlayerLegStat(index, player.id, event.target.value)} placeholder="未入力可" style={{ ...inputStyle, marginBottom: 0 }} />
                             </div>)}
-                          </div>)}
+                          </div>
+                        </details>
+                        {selectedAwardOptions.length > 0 && <details style={{ marginTop: 9, borderTop: '1px solid #edf0f4', paddingTop: 9 }}>
+                          <summary style={{ fontSize: 13, fontWeight: 'bold', color: '#315a7d', padding: '4px 0' }}>＋ アワード回数入力（任意）</summary>
+                          <div style={{ paddingTop: 9 }}>
+                            {(matchType === 'singles'
+                              ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
+                              : [...selectedTeamA, ...selectedTeamB]
+                            ).map(player => <div key={player.id} style={{ marginTop: 8, padding: 9, background: '#f6f8fb', borderRadius: 9 }}>
+                              <strong style={{ fontSize: 13 }}>{player.name}</strong>
+                              {selectedAwardOptions.map(award => <div key={award} style={{ marginTop: 8 }}>
+                                <label style={{ display: 'block', fontSize: 12, marginBottom: 4 }}>{award}</label>
+                                <input type="number" min="0" step="1" value={newMatchAwards[String(index + 1)]?.[player.id]?.[award] || ''} onChange={event => updateNewMatchAward(String(index + 1), player.id, award, event.target.value)} placeholder="回数（未入力は0）" style={{ ...inputStyle, marginBottom: 0 }} />
+                              </div>)}
+                            </div>)}
+                          </div>
                         </details>}
                       </div>
-                    ))}
+                  ))}
 
-
-                    <button
-                      onClick={saveMatch}
-                      disabled={matchSaving}
-                      style={buttonStyle}
-                    >
-                      {matchSaving ? '保存中...' : 'この試合を保存'}
-                    </button>
-
-                    {matchStatus && (
-                      <p style={{
-                        color: matchStatus.includes('保存しました')
-                          ? '#16803c'
-                          : '#c62828',
-                      }}>
-                        {matchStatus}
-                      </p>
-                    )}
-                  </>}
+                  <button onClick={saveMatch} disabled={matchSaving} style={{ ...buttonStyle, padding: 15, borderRadius: 11, fontSize: 16, fontWeight: 700, marginTop: 5, boxShadow: '0 2px 5px rgba(23, 105, 170, 0.2)' }}>
+                    {matchSaving ? '保存中...' : 'この試合を保存'}
+                  </button>
+                  {matchStatus && <p style={{ color: matchStatus.includes('保存しました') ? '#16803c' : '#c62828', fontSize: 13, marginBottom: 0 }}>{matchStatus}</p>}
+                </>}
               </section>
 
               <section style={{
