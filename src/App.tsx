@@ -46,6 +46,7 @@ type Match = {
   bLegWins: number;
   createdAt: string;
   updatedAt: string;
+  awardsByPlayerJson?: string;
   [key: string]: unknown;
 };
 
@@ -72,6 +73,7 @@ const buttonStyle = {
 };
 
 const games = ['501', '701', 'Cricket', 'Count Up'];
+const awardOptions = ['TON80', 'Hat Trick', 'White Horse', '3 IN A BED', '3 IN A BLACK', 'LOW TON', 'HIGH TON', '3連勝'];
 const STORAGE_DAYS = 30;
 
 function newLeg(): Leg {
@@ -199,6 +201,10 @@ export default function App() {
   const [matches, setMatches] = useState<Match[]>([]);
   const [matchesLoading, setMatchesLoading] = useState(false);
   const [matchesStatus, setMatchesStatus] = useState('');
+  const [newMatchAwards, setNewMatchAwards] = useState<Record<string, string[]>>({});
+  const [recordDrafts, setRecordDrafts] = useState<Record<string, { stats: Record<string, Record<string, string>>; awards: Record<string, string[]> }>>({});
+  const [recordSavingId, setRecordSavingId] = useState('');
+  const [recordStatus, setRecordStatus] = useState<Record<string, string>>({});
 
   useEffect(() => {
     let active = true;
@@ -658,6 +664,7 @@ export default function App() {
             teamBIds: selectedB,
             boardNumber: boardNumber ? Number(boardNumber) : null,
             handicap,
+            awardsByPlayer: Object.fromEntries(allIds.map(id => [id, newMatchAwards[id] || []])),
             legs: legs.map((leg, index) => ({
               gameType: leg.gameType,
               winnerId: index === 2 && firstTwoSameWinner ? '' : leg.winnerId,
@@ -675,7 +682,7 @@ export default function App() {
       setMatchStatus('試合を保存しました。');
       setPlayerAId(''); setPlayerBId('');
       setTeamAIds(['', '']); setTeamBIds(['', '']);
-      setBoardNumber(''); setHandicap(false); setMatchType('singles');
+      setBoardNumber(''); setHandicap(false); setMatchType('singles'); setNewMatchAwards({});
       setLegs([newLeg(), newLeg(), newLeg()]);
       await loadMatches(code, activeAccessType);
     } catch (error) {
@@ -699,6 +706,94 @@ export default function App() {
     setLegs(current => current.map((leg, i) => i === index
       ? { ...leg, playerStats: { ...(leg.playerStats || {}), [playerId]: value } }
       : leg));
+  }
+
+  function toggleAward(playerId: string, award: string) {
+    setNewMatchAwards(current => {
+      const existing = current[playerId] || [];
+      return { ...current, [playerId]: existing.includes(award)
+        ? existing.filter(item => item !== award)
+        : [...existing, award] };
+    });
+  }
+
+  function draftForMatch(match: Match) {
+    const ids: string[] = match.matchType === 'doubles'
+      ? [...safeJsonArray(match.teamAIdsJson), ...safeJsonArray(match.teamBIdsJson)]
+      : [match.playerAId, match.playerBId];
+    const stats: Record<string, Record<string, string>> = {};
+    ids.forEach(id => { stats[id] = {}; });
+    for (let n = 1; n <= 3; n++) {
+      const stored = safeJsonObject(match[`leg${n}PlayerStatsJson`]);
+      ids.forEach(id => {
+        const legacy = match.matchType === 'doubles' ? undefined
+          : match[id === match.playerAId ? `leg${n}AStat` : `leg${n}BStat`];
+        const value = stored[id] ?? legacy;
+        if (value !== undefined && value !== null && value !== '') stats[id][String(n)] = String(value);
+      });
+    }
+    const awards = safeJsonObject(match.awardsByPlayerJson) as Record<string, unknown>;
+    const awardDraft: Record<string, string[]> = {};
+    ids.forEach(id => awardDraft[id] = Array.isArray(awards[id]) ? (awards[id] as unknown[]).map(String) : []);
+    return { stats, awards: awardDraft };
+  }
+
+  function ensureRecordDraft(match: Match) {
+    setRecordDrafts(current => current[match.id] ? current : { ...current, [match.id]: draftForMatch(match) });
+  }
+
+  function updateRecordStat(matchId: string, playerId: string, legNumber: string, value: string) {
+    setRecordDrafts(current => {
+      const draft = current[matchId];
+      if (!draft) return current;
+      return { ...current, [matchId]: { ...draft, stats: { ...draft.stats, [playerId]: { ...(draft.stats[playerId] || {}), [legNumber]: value } } } };
+    });
+  }
+
+  function updateRecordAward(matchId: string, playerId: string, award: string) {
+    setRecordDrafts(current => {
+      const draft = current[matchId];
+      if (!draft) return current;
+      const old = draft.awards[playerId] || [];
+      const next = old.includes(award) ? old.filter(item => item !== award) : [...old, award];
+      return { ...current, [matchId]: { ...draft, awards: { ...draft.awards, [playerId]: next } } };
+    });
+  }
+
+  async function saveIndividualRecord(match: Match) {
+    if (!selectedMeeting || !idToken) return;
+    const draft = recordDrafts[match.id] || draftForMatch(match);
+    const code = currentCode();
+    if (!code) return;
+    setRecordSavingId(match.id);
+    setRecordStatus(current => ({ ...current, [match.id]: '' }));
+    try {
+      const playerRecords: Record<string, { stats: Record<string, number | null>; awards: string[] }> = {};
+      Object.keys(draft.stats).forEach(playerId => {
+        const stats: Record<string, number | null> = {};
+        Object.entries(draft.stats[playerId] || {}).forEach(([leg, value]) => {
+          const textValue = String(value ?? '').trim();
+          if (textValue !== '' && (!Number.isFinite(Number(textValue)) || Number(textValue) < 0)) {
+            throw new Error('スタッツは0以上の数値で入力してください。');
+          }
+          stats[leg] = textValue === '' ? null : Number(textValue);
+        });
+        playerRecords[playerId] = { stats, awards: draft.awards[playerId] || [] };
+      });
+      const response = await fetch(`/api/meetings/${encodeURIComponent(selectedMeeting.id)}/matches/${encodeURIComponent(match.id)}/individual-record`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}`, ...accessHeaders(activeAccessType, code) },
+        body: JSON.stringify({ playerRecords }),
+      });
+      const result = await response.json() as { match?: Match; error?: string };
+      if (!response.ok || !result.match) throw new Error(result.error || '個人記録を保存できませんでした');
+      setMatches(current => current.map(item => item.id === match.id ? result.match! : item));
+      setRecordStatus(current => ({ ...current, [match.id]: '個人記録を保存しました。' }));
+    } catch (error) {
+      setRecordStatus(current => ({ ...current, [match.id]: error instanceof Error ? error.message : '保存に失敗しました' }));
+    } finally {
+      setRecordSavingId('');
+    }
   }
 
   async function loadMasterMeetings() {
@@ -822,6 +917,9 @@ export default function App() {
     setMatches([]);
     setMatchesStatus('');
     setMatchStatus('');
+    setNewMatchAwards({});
+    setRecordDrafts({});
+    setRecordStatus({});
     setPlayerAId('');
     setPlayerBId('');
     setBoardNumber('');
@@ -972,6 +1070,7 @@ export default function App() {
     let played = 0, wins = 0, losses = 0, legsWon = 0, legsLost = 0;
     const oneZeroOne: number[] = [];
     const cricket: number[] = [];
+    const awardCounts: Record<string, number> = {};
     completedMatches.forEach(match => {
       const teamA: string[] = match.matchType === 'doubles' ? safeJsonArray(match.teamAIdsJson) : [match.playerAId];
       const teamB: string[] = match.matchType === 'doubles' ? safeJsonArray(match.teamBIdsJson) : [match.playerBId];
@@ -982,13 +1081,15 @@ export default function App() {
       if (won) wins++; else losses++;
       legsWon += Number(isA ? match.aLegWins : match.bLegWins) || 0;
       legsLost += Number(isA ? match.bLegWins : match.aLegWins) || 0;
+      const matchAwards = safeJsonObject(match.awardsByPlayerJson);
+      const selectedAwards = Array.isArray(matchAwards[player.id]) ? matchAwards[player.id] as string[] : [];
+      selectedAwards.forEach(award => { awardCounts[award] = (awardCounts[award] || 0) + 1; });
       for (let i = 1; i <= 3; i++) {
         const game = String(match[`leg${i}Game`] || '');
         let raw: unknown;
-        if (match.matchType === 'doubles') {
-          const stats = safeJsonObject(match[`leg${i}PlayerStatsJson`]);
-          raw = stats[player.id];
-        } else {
+        const stats = safeJsonObject(match[`leg${i}PlayerStatsJson`]);
+        raw = stats[player.id];
+        if ((raw === undefined || raw === null || raw === '') && match.matchType !== 'doubles') {
           raw = match[isA ? `leg${i}AStat` : `leg${i}BStat`];
         }
         if (raw !== undefined && raw !== null && raw !== '') {
@@ -1003,7 +1104,7 @@ export default function App() {
     const legTotal = legsWon + legsLost;
     return { id: player.id, name: player.name, played, wins, losses, legsWon, legsLost,
       legRate: legTotal ? legsWon / legTotal * 100 : 0, winRate: played ? wins / played * 100 : 0,
-      oneZeroOne, cricket };
+      oneZeroOne, cricket, awardCounts };
   }).sort((a,b) => b.winRate-a.winRate || b.legRate-a.legRate || b.wins-a.wins);
 
   function safeJsonArray(value: unknown): string[] {
@@ -1390,7 +1491,8 @@ export default function App() {
                           </>}
                         </select>
 
-                        <p style={{ fontSize: 13, fontWeight: 'bold' }}>スタッツ（任意入力・個人別）</p>
+                        <details style={{ marginTop: 8 }}>
+                          <summary style={{ fontSize: 13, fontWeight: 'bold' }}>スタッツ入力（任意・後から入力可）</summary>
                         {(matchType === 'singles'
                           ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
                           : [...selectedTeamA, ...selectedTeamB]
@@ -1405,8 +1507,22 @@ export default function App() {
                               : updatePlayerLegStat(index, player.id, event.target.value)}
                             placeholder="未入力可" style={inputStyle} />
                         </div>)}
+                        </details>
                       </div>
                     ))}
+
+                    <details style={{ marginBottom: 14 }}>
+                      <summary style={{ fontSize: 13, fontWeight: 'bold' }}>アワード入力（任意・個人別）</summary>
+                      {(matchType === 'singles'
+                        ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
+                        : [...selectedTeamA, ...selectedTeamB]
+                      ).map(player => <div key={player.id} style={{ marginTop: 10, padding: 10, background: '#f7f7f7', borderRadius: 8 }}>
+                        <strong>{player.name}</strong>
+                        {awardOptions.map(award => <label key={award} style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
+                          <input type="checkbox" checked={(newMatchAwards[player.id] || []).includes(award)} onChange={() => toggleAward(player.id, award)} />{award}
+                        </label>)}
+                      </div>)}
+                    </details>
 
                     <button
                       onClick={saveMatch}
@@ -1511,6 +1627,29 @@ export default function App() {
                               </>}
                         </p>
                       ))}
+                      <details style={{ marginTop: 10 }} onToggle={event => { if ((event.currentTarget as HTMLDetailsElement).open) ensureRecordDraft(match); }}>
+                        <summary>スタッツ・アワードを追加／修正</summary>
+                        {(() => {
+                          const draft = recordDrafts[match.id] || draftForMatch(match);
+                          const ids: string[] = match.matchType === 'doubles' ? [...safeJsonArray(match.teamAIdsJson), ...safeJsonArray(match.teamBIdsJson)] : [match.playerAId, match.playerBId];
+                          const names = match.matchType === 'doubles' ? [...safeJsonArray(match.teamANamesJson), ...safeJsonArray(match.teamBNamesJson)] : [match.playerAName, match.playerBName];
+                          return <div style={{ marginTop: 10 }}>
+                            {ids.map((playerId, playerIndex) => <div key={playerId} style={{ padding: 10, marginBottom: 10, background: '#f7f7f7', borderRadius: 8 }}>
+                              <strong>{names[playerIndex]}</strong>
+                              {[1,2,3].filter(n => !!match[`leg${n}Game`] && !(n === 3 && !match[`leg3WinnerId`] && Number(match.aLegWins) + Number(match.bLegWins) === 2)).map(n => <div key={n} style={{ marginTop: 8 }}>
+                                <label>第{n}レッグ・{String(match[`leg${n}Game`])}{String(match[`leg${n}Game`]) === 'Cricket' ? ' MPR' : ' スタッツ'}</label>
+                                <input type="number" min="0" step="0.01" value={draft.stats[playerId]?.[String(n)] || ''} onChange={event => updateRecordStat(match.id, playerId, String(n), event.target.value)} placeholder="未入力可" style={inputStyle} />
+                              </div>)}
+                              <p style={{ fontSize: 13, fontWeight: 'bold' }}>アワード</p>
+                              {awardOptions.map(award => <label key={award} style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 5 }}>
+                                <input type="checkbox" checked={(draft.awards[playerId] || []).includes(award)} onChange={() => updateRecordAward(match.id, playerId, award)} />{award}
+                              </label>)}
+                            </div>)}
+                            <button onClick={() => saveIndividualRecord(match)} disabled={recordSavingId === match.id} style={buttonStyle}>{recordSavingId === match.id ? '保存中...' : '個人記録を保存'}</button>
+                            {recordStatus[match.id] && <p style={{ color: recordStatus[match.id].includes('保存しました') ? '#16803c' : '#c62828' }}>{recordStatus[match.id]}</p>}
+                          </div>;
+                        })()}
+                      </details>
                     </article>
                   ))
                 )}
@@ -1575,6 +1714,11 @@ export default function App() {
                         Cricket MPR：{average(player.cricket)}
                         （{player.cricket.length}件）
                       </p>
+
+                      <details style={{ marginTop: 8 }}>
+                        <summary>アワード獲得数</summary>
+                        {Object.keys(player.awardCounts).length === 0 ? <p style={{ color: '#888' }}>獲得記録はありません。</p> : awardOptions.filter(award => player.awardCounts[award]).map(award => <p key={award} style={{ fontSize: 13, margin: '4px 0' }}>{award}：{player.awardCounts[award]}回</p>)}
+                      </details>
 
                       <details style={{ marginTop: 8 }}>
                         <summary>対戦相手別の成績</summary>

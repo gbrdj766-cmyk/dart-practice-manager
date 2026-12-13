@@ -1,3 +1,4 @@
+
 interface Env {
   GOOGLE_SERVICE_ACCOUNT_JSON_V2: { get(): Promise<string> };
   DART_MASTER_KEY: { get(): Promise<string> };
@@ -472,11 +473,13 @@ async function handleAdminCheck(
 }
 
 const MATCH_GAMES = new Set(['501', '701', 'Cricket', 'Count Up']);
+const MATCH_AWARDS = new Set(['TON80', 'Hat Trick', 'White Horse', '3 IN A BED', '3 IN A BLACK', 'LOW TON', 'HIGH TON', '3連勝']);
 
 async function handleMatches(
   request: Request,
   env: Env,
-  meetingId: string
+  meetingId: string,
+  matchId = ''
 ): Promise<Response> {
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
@@ -524,6 +527,7 @@ async function handleMatches(
         playerAStat?: number | null; playerBStat?: number | null;
         playerStats?: Record<string, number | null>;
       }>;
+      awardsByPlayer?: Record<string, string[]>;
     };
     const matchType = body.matchType === 'doubles' ? 'doubles' : 'singles';
     const teamAIds = matchType === 'doubles' ? (body.teamAIds || []) : [body.playerAId || ''];
@@ -566,6 +570,12 @@ async function handleMatches(
     });
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
+    const awardsByPlayer = body.awardsByPlayer || {};
+    for (const [playerId, awards] of Object.entries(awardsByPlayer)) {
+      if (!allIds.includes(playerId) || !Array.isArray(awards) || awards.some(award => !MATCH_AWARDS.has(award))) {
+        return json({ error: 'INVALID_AWARD' }, 400);
+      }
+    }
     const data: Record<string, unknown> = {
       matchType,
       playerAId: teamAIds[0], playerAName: teamANames[0],
@@ -574,15 +584,18 @@ async function handleMatches(
       teamBIdsJson: JSON.stringify(teamBIds), teamBNamesJson: JSON.stringify(teamBNames),
       handicap: !!body.handicap, completed: aWins >= 2 || bWins >= 2,
       aLegWins: aWins, bLegWins: bWins, createdAt: now, updatedAt: now,
+      awardsByPlayerJson: JSON.stringify(awardsByPlayer),
     };
     if (body.boardNumber != null) data.boardNumber = body.boardNumber;
     legs.forEach((leg, index) => {
       const number = index + 1;
       data[`leg${number}Game`] = leg.gameType;
       data[`leg${number}WinnerId`] = leg.winnerId;
-      if (matchType === 'doubles') {
-        data[`leg${number}PlayerStatsJson`] = JSON.stringify(leg.playerStats);
-      } else {
+      const playerStats: Record<string, number | null> = matchType === 'doubles'
+        ? { ...(leg.playerStats || {}) }
+        : { [teamAIds[0]]: leg.aStat ?? null, [teamBIds[0]]: leg.bStat ?? null };
+      data[`leg${number}PlayerStatsJson`] = JSON.stringify(playerStats);
+      if (matchType === 'singles') {
         if (leg.aStat != null) data[`leg${number}AStat`] = leg.aStat;
         if (leg.bStat != null) data[`leg${number}BStat`] = leg.bStat;
       }
@@ -592,6 +605,62 @@ async function handleMatches(
     });
     if (!saved.ok) return json({ error: 'MATCH_SAVE_FAILED' }, 500);
     return json({ match: { id, ...data } }, 201);
+  }
+
+  if (request.method === 'PATCH') {
+    const body = await request.json() as {
+      playerRecords?: Record<string, { stats?: Record<string, number | null>; awards?: string[] }>;
+    };
+    const records = body.playerRecords || {};
+    if (!matchId) return json({ error: 'MATCH_NOT_FOUND' }, 404);
+    const actualPath = `${path}/${encodeURIComponent(matchId)}`;
+    const actualResponse = await firestoreRequest(token, actualPath);
+    if (!actualResponse.ok) return json({ error: 'MATCH_NOT_FOUND' }, 404);
+    const current = readFields(await actualResponse.json() as FirestoreDocument);
+    const teamA: string[] = current.matchType === 'doubles'
+      ? JSON.parse(String(current.teamAIdsJson || '[]')) : [String(current.playerAId || '')];
+    const teamB: string[] = current.matchType === 'doubles'
+      ? JSON.parse(String(current.teamBIdsJson || '[]')) : [String(current.playerBId || '')];
+    const allIds = [...teamA, ...teamB].filter(Boolean);
+    if (Object.keys(records).some(id => !allIds.includes(id))) return json({ error: 'PLAYER_NOT_IN_MATCH' }, 400);
+    const update: Record<string, unknown> = {};
+    for (const n of [1, 2, 3]) {
+      let parsed: Record<string, unknown> = {};
+      try { parsed = JSON.parse(String(current[`leg${n}PlayerStatsJson`] || '{}')); } catch { parsed = {}; }
+      for (const [playerId, record] of Object.entries(records)) {
+        const value = record?.stats?.[String(n)];
+        if (value !== undefined) {
+          if (value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)) return json({ error: 'INVALID_STAT' }, 400);
+          if (value === null) delete parsed[playerId]; else parsed[playerId] = value;
+        }
+      }
+      update[`leg${n}PlayerStatsJson`] = JSON.stringify(parsed);
+      if (current.matchType !== 'doubles') {
+        if (records[String(current.playerAId)]?.stats?.[String(n)] !== undefined) {
+          const value = records[String(current.playerAId)].stats![String(n)];
+          if (value === null) update[`leg${n}AStat`] = null; else update[`leg${n}AStat`] = value;
+        }
+        if (records[String(current.playerBId)]?.stats?.[String(n)] !== undefined) {
+          const value = records[String(current.playerBId)].stats![String(n)];
+          if (value === null) update[`leg${n}BStat`] = null; else update[`leg${n}BStat`] = value;
+        }
+      }
+    }
+    let awards: Record<string, unknown> = {};
+    try { awards = JSON.parse(String(current.awardsByPlayerJson || '{}')); } catch { awards = {}; }
+    for (const [playerId, record] of Object.entries(records)) {
+      const selected = record?.awards || [];
+      if (!Array.isArray(selected) || selected.some(award => !MATCH_AWARDS.has(award))) return json({ error: 'INVALID_AWARD' }, 400);
+      awards[playerId] = selected;
+    }
+    update.awardsByPlayerJson = JSON.stringify(awards);
+    update.updatedAt = new Date().toISOString();
+    const mask = Object.keys(update).map(key => `updateMask.fieldPaths=${encodeURIComponent(key)}`).join('&');
+    const saved = await firestoreRequest(token, `${actualPath}?${mask}`, {
+      method: 'PATCH', body: JSON.stringify({ fields: fields(update) }),
+    });
+    if (!saved.ok) return json({ error: 'INDIVIDUAL_RECORD_SAVE_FAILED' }, 500);
+    return json({ match: { id: matchId, ...current, ...update } });
   }
 
   return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
@@ -791,6 +860,19 @@ export default {
           request,
           env,
           decodeURIComponent(adminMatch[1])
+        );
+      }
+
+      const individualRecordMatch = path.match(
+        /^\/api\/meetings\/([^/]+)\/matches\/([^/]+)\/individual-record$/
+      );
+
+      if (individualRecordMatch) {
+        return await handleMatches(
+          request,
+          env,
+          decodeURIComponent(individualRecordMatch[1]),
+          decodeURIComponent(individualRecordMatch[2])
         );
       }
 
