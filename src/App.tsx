@@ -705,7 +705,7 @@ export default function App() {
       setMatchStatus('試合を保存しました。');
       setPlayerAId(''); setPlayerBId('');
       setTeamAIds(['', '']); setTeamBIds(['', '']);
-      setBoardNumber(''); setHandicap(false); setMatchType('singles'); setNewMatchAwards({}); setSelectedAwardOptions([]);
+      setBoardNumber(''); setHandicap(false); setMatchType('singles'); setNewMatchAwards({});
       setLegs([newLeg(), newLeg(), newLeg()]);
       await loadMatches(code, activeAccessType);
     } catch (error) {
@@ -972,7 +972,7 @@ export default function App() {
     setMatchesStatus('');
     setMatchStatus('');
     setNewMatchAwards({});
-    setSelectedAwardOptions([]);
+    // Keep the award options loaded from the selected meeting.
     setRecordDrafts({});
     setRecordStatus({});
     setPlayerAId('');
