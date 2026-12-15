@@ -1,4 +1,3 @@
-
 interface Env {
   GOOGLE_SERVICE_ACCOUNT_JSON_V2: { get(): Promise<string> };
   DART_MASTER_KEY: { get(): Promise<string> };
@@ -416,6 +415,7 @@ async function handleParticipants(
   }
 
   if (request.method === 'POST') {
+    if (meeting.tournamentStatus && meeting.tournamentStatus !== 'open') return json({ error: 'TOURNAMENT_CLOSED' }, 409);
     const body = await request.json() as { name?: string };
     const name = body.name?.trim();
 
@@ -482,7 +482,97 @@ async function handleAdminCheck(
   return json({ authorized: true });
 }
 
+
 const MATCH_GAMES = new Set(['501', '701', 'Cricket', 'Count Up']);
+
+function safeObject(value: unknown): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(String(value || '{}'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+function statToContinuousIndex(value: number, game: '01' | 'Cricket'): number {
+  const anchors = game === '01'
+    ? [0, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 102, 109, 116, 123, 130]
+    : [0, 1.30, 1.50, 1.70, 1.90, 2.10, 2.30, 2.50, 2.70, 2.90, 3.10, 3.30, 3.50, 3.75, 4.00, 4.25, 4.50, 4.75];
+  if (!Number.isFinite(value) || value <= 0) return 1;
+  if (value >= anchors[anchors.length - 1]) return 18;
+  for (let i = 1; i < anchors.length; i++) {
+    if (value <= anchors[i]) {
+      const ratio = (value - anchors[i - 1]) / (anchors[i] - anchors[i - 1]);
+      return i + ratio;
+    }
+  }
+  return 18;
+}
+
+function tournamentPlayerRows(participantDocs: FirestoreDocument[], matchDocs: FirestoreDocument[]) {
+  const participants = participantDocs.map(doc => ({ id: documentId(doc), ...readFields(doc) } as Record<string, unknown> & { id: string }));
+  const completed = matchDocs.map(doc => ({ id: documentId(doc), ...readFields(doc) } as Record<string, unknown> & { id: string }))
+    .filter(match => match.completed === true || match.completed === 'true');
+  return participants.map(player => {
+    let legsWon = 0;
+    let legsLost = 0;
+    const oneZeroOne: number[] = [];
+    const cricket: number[] = [];
+    for (const match of completed) {
+      const teamA: string[] = match.matchType === 'doubles'
+        ? (() => { try { return JSON.parse(String(match.teamAIdsJson || '[]')); } catch { return []; } })()
+        : [String(match.playerAId || '')];
+      const teamB: string[] = match.matchType === 'doubles'
+        ? (() => { try { return JSON.parse(String(match.teamBIdsJson || '[]')); } catch { return []; } })()
+        : [String(match.playerBId || '')];
+      const isA = teamA.includes(String(player.id));
+      const isB = teamB.includes(String(player.id));
+      if (!isA && !isB) continue;
+      legsWon += Number(isA ? match.aLegWins : match.bLegWins) || 0;
+      legsLost += Number(isA ? match.bLegWins : match.aLegWins) || 0;
+      for (let n = 1; n <= 3; n++) {
+        const winner = String(match[`leg${n}WinnerId`] || '');
+        if (!winner) continue;
+        const game = String(match[`leg${n}Game`] || '');
+        if (game !== '501' && game !== '701' && game !== 'Cricket') continue;
+        const stats = safeObject(match[`leg${n}PlayerStatsJson`]);
+        let raw: unknown = stats[String(player.id)];
+        if ((raw === undefined || raw === null || raw === '') && match.matchType !== 'doubles') {
+          raw = isA ? match[`leg${n}AStat`] : match[`leg${n}BStat`];
+        }
+        const stat = raw === undefined || raw === null || raw === '' ? 0 : Number(raw);
+        const value = Number.isFinite(stat) && stat >= 0 ? stat : 0;
+        if (game === '501' || game === '701') oneZeroOne.push(value);
+        if (game === 'Cricket') cricket.push(value);
+      }
+    }
+    const legTotal = legsWon + legsLost;
+    const avg01 = oneZeroOne.length ? oneZeroOne.reduce((a, b) => a + b, 0) / oneZeroOne.length : null;
+    const avgCricket = cricket.length ? cricket.reduce((a, b) => a + b, 0) / cricket.length : null;
+    const converted: number[] = [];
+    if (avg01 !== null) converted.push(statToContinuousIndex(avg01, '01'));
+    if (avgCricket !== null) converted.push(statToContinuousIndex(avgCricket, 'Cricket'));
+    const statScore = converted.length ? converted.reduce((a, b) => a + b, 0) / converted.length : 1;
+    return {
+      id: String(player.id),
+      name: String(player.name || ''),
+      legsWon,
+      legsLost,
+      legTotal,
+      legRate: legTotal ? legsWon / legTotal : 0,
+      avg01,
+      avgCricket,
+      statScore,
+    };
+  });
+}
+
+function compareBase(a: { legsWon: number; legTotal: number }, b: { legsWon: number; legTotal: number }): number {
+  const aDenominator = a.legTotal || 1;
+  const bDenominator = b.legTotal || 1;
+  const leftProduct = a.legsWon * bDenominator;
+  const rightProduct = b.legsWon * aDenominator;
+  if (leftProduct !== rightProduct) return rightProduct - leftProduct;
+  return b.legsWon - a.legsWon;
+}
 
 async function handleMatches(
   request: Request,
@@ -509,10 +599,17 @@ async function handleMatches(
     const matches: Array<Record<string, unknown> & { id: string }> =
       (result.documents || []).map(doc => ({ id: documentId(doc), ...readFields(doc) }));
     matches.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
-    return json({ matches });
+    return json({
+      matches,
+      tournamentStatus: String(meeting.tournamentStatus || 'open'),
+      tieGroupsJson: String(meeting.tieGroupsJson || '[]'),
+      tournamentNotice: String(meeting.tournamentNotice || ''),
+      finalRankingJson: String(meeting.finalRankingJson || '[]'),
+    });
   }
 
   if (request.method === 'POST') {
+    if (meeting.tournamentStatus && meeting.tournamentStatus !== 'open') return json({ error: 'TOURNAMENT_CLOSED' }, 409);
     const body = await request.json() as {
       matchType?: 'singles' | 'doubles';
       playerAId?: string; playerBId?: string;
@@ -678,6 +775,122 @@ async function handleMatches(
   }
 
   return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+}
+
+
+async function handleTournament(
+  request: Request,
+  env: Env,
+  meetingId: string,
+  action: 'end' | 'finalize'
+): Promise<Response> {
+  if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+  const uid = await authenticatedUid(request);
+  if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
+  const token = await getGoogleAccessToken(env);
+  const meeting = await getMeeting(token, meetingId);
+  if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
+  const access = await verifyMeetingAccess(request, meeting);
+  if (access !== 'admin') return json({ error: 'ADMIN_REQUIRED' }, 403);
+
+  const participantsPath = `/meetings/${encodeURIComponent(meetingId)}/participants`;
+  const matchesPath = `/meetings/${encodeURIComponent(meetingId)}/matches`;
+  const [participantDocs, matchDocs] = await Promise.all([
+    listCollection(token, participantsPath),
+    listCollection(token, matchesPath),
+  ]);
+
+  if (action === 'end') {
+    if (meeting.tournamentStatus === 'finalized') return json({ error: 'TOURNAMENT_ALREADY_FINALIZED' }, 409);
+    if (meeting.tournamentStatus === 'ended') return json({ error: 'TOURNAMENT_ALREADY_ENDED' }, 409);
+    if (matchDocs.length === 0) return json({ error: 'NO_MATCHES' }, 400);
+    const unfinished = matchDocs.filter(doc => {
+      const data = readFields(doc);
+      return data.completed !== true && data.completed !== 'true';
+    });
+    if (unfinished.length) return json({ error: 'UNFINISHED_MATCHES', count: unfinished.length }, 409);
+
+    const rows = tournamentPlayerRows(participantDocs, matchDocs);
+    const groups: Array<{ ids: string[]; names: string[]; legsWon: number; legRate: number }> = [];
+    const buckets: typeof rows[] = [];
+    for (const row of rows) {
+      const existing = buckets.find(group => {
+        const first = group[0];
+        return first.legsWon === row.legsWon &&
+          first.legsWon * (row.legTotal || 1) === row.legsWon * (first.legTotal || 1);
+      });
+      if (existing) existing.push(row); else buckets.push([row]);
+    }
+    for (const group of buckets.filter(item => item.length > 1)) {
+      groups.push({
+        ids: group.map(item => item.id),
+        names: group.map(item => item.name),
+        legsWon: group[0].legsWon,
+        legRate: group[0].legRate * 100,
+      });
+    }
+    const namesText = groups.map(group => group.names.join('・')).join('、');
+    const notice = groups.length
+      ? `${namesText}は各試合のスタッツを入力してください。同率順で終了する場合は未記入で完了してください。未入力は0として扱います。`
+      : 'レグ勝率・勝ちレグ数で同率の参加者はいません。管理者が最終順位を確定できます。';
+    const update = {
+      tournamentStatus: 'ended',
+      tieGroupsJson: JSON.stringify(groups),
+      tournamentNotice: notice,
+      tournamentEndedAt: new Date().toISOString(),
+      finalRankingJson: '[]',
+    };
+    const mask = Object.keys(update).map(key => `updateMask.fieldPaths=${encodeURIComponent(key)}`).join('&');
+    const saved = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}?${mask}`, {
+      method: 'PATCH', body: JSON.stringify({ fields: fields(update) }),
+    });
+    if (!saved.ok) return json({ error: 'TOURNAMENT_END_SAVE_FAILED' }, 500);
+    return json(update);
+  }
+
+  if (meeting.tournamentStatus !== 'ended') return json({ error: 'TOURNAMENT_NOT_ENDED' }, 409);
+  const rows = tournamentPlayerRows(participantDocs, matchDocs);
+  let tieGroups: Array<{ ids: string[]; names: string[] }> = [];
+  try { tieGroups = JSON.parse(String(meeting.tieGroupsJson || '[]')); } catch { tieGroups = []; }
+  const tiedIds = new Set(tieGroups.flatMap(group => group.ids || []));
+  const sorted = [...rows].sort((a, b) => {
+    const base = compareBase(a, b);
+    if (Math.abs(base) > 1e-12) return base;
+    if (tiedIds.has(a.id) && tiedIds.has(b.id) && Math.abs(a.statScore - b.statScore) > 1e-9) return b.statScore - a.statScore;
+    return 0;
+  });
+  let currentRank = 0;
+  const ranking = sorted.map((row, index) => {
+    if (index === 0) currentRank = 1;
+    else {
+      const previous = sorted[index - 1];
+      const sameBase = Math.abs(compareBase(row, previous)) <= 1e-12;
+      const sameStat = !tiedIds.has(row.id) || !tiedIds.has(previous.id) || Math.abs(row.statScore - previous.statScore) <= 1e-9;
+      if (!sameBase || !sameStat) currentRank = index + 1;
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      rank: currentRank,
+      legsWon: row.legsWon,
+      legsLost: row.legsLost,
+      legRate: row.legRate * 100,
+      statScore: tiedIds.has(row.id) ? row.statScore : null,
+      avg01: row.avg01,
+      avgCricket: row.avgCricket,
+    };
+  });
+  const update = {
+    tournamentStatus: 'finalized',
+    finalRankingJson: JSON.stringify(ranking),
+    rankingFinalizedAt: new Date().toISOString(),
+  };
+  const mask = Object.keys(update).map(key => `updateMask.fieldPaths=${encodeURIComponent(key)}`).join('&');
+  const saved = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}?${mask}`, {
+    method: 'PATCH', body: JSON.stringify({ fields: fields(update) }),
+  });
+  if (!saved.ok) return json({ error: 'TOURNAMENT_FINALIZE_SAVE_FAILED' }, 500);
+  return json(update);
 }
 
 async function verifyMasterKey(request: Request, env: Env): Promise<boolean> {
@@ -851,6 +1064,19 @@ export default {
 
       if (path === '/api/meetings') {
         return await handleMeetings(request, env);
+      }
+
+      const tournamentMatch = path.match(
+        /^\/api\/meetings\/([^/]+)\/tournament\/(end|finalize)$/
+      );
+
+      if (tournamentMatch) {
+        return await handleTournament(
+          request,
+          env,
+          decodeURIComponent(tournamentMatch[1]),
+          tournamentMatch[2] as 'end' | 'finalize'
+        );
       }
 
       const participantsMatch = path.match(

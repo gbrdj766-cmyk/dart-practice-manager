@@ -57,6 +57,10 @@ type Match = {
 
 type AccessType = 'participant' | 'admin';
 
+type TournamentTieGroup = { ids: string[]; names: string[]; legsWon: number; legRate: number };
+type TournamentFinalRow = { id: string; name: string; rank: number; legsWon: number; legsLost: number; legRate: number; statScore: number | null; avg01: number | null; avgCricket: number | null };
+type TournamentState = { status: 'open' | 'ended' | 'finalized'; tieGroups: TournamentTieGroup[]; notice: string; finalRanking: TournamentFinalRow[] };
+
 const inputStyle = {
   boxSizing: 'border-box' as const,
   width: '100%',
@@ -212,6 +216,9 @@ export default function App() {
   const [recordDrafts, setRecordDrafts] = useState<Record<string, { stats: Record<string, Record<string, string>>; awards: Record<string, Record<string, Record<string, string>>> }>>({});
   const [recordSavingId, setRecordSavingId] = useState('');
   const [recordStatus, setRecordStatus] = useState<Record<string, string>>({});
+  const [tournament, setTournament] = useState<TournamentState>({ status: 'open', tieGroups: [], notice: '', finalRanking: [] });
+  const [tournamentBusy, setTournamentBusy] = useState(false);
+  const [tournamentStatusMessage, setTournamentStatusMessage] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -404,6 +411,10 @@ export default function App() {
 
     const result = await response.json() as {
       matches?: Match[];
+      tournamentStatus?: string;
+      tieGroupsJson?: string;
+      tournamentNotice?: string;
+      finalRankingJson?: string;
       error?: string;
     };
 
@@ -413,6 +424,16 @@ export default function App() {
       );
     }
 
+    let tieGroups: TournamentTieGroup[] = [];
+    let finalRanking: TournamentFinalRow[] = [];
+    try { tieGroups = JSON.parse(result.tieGroupsJson || '[]'); } catch { tieGroups = []; }
+    try { finalRanking = JSON.parse(result.finalRankingJson || '[]'); } catch { finalRanking = []; }
+    setTournament({
+      status: result.tournamentStatus === 'finalized' ? 'finalized' : result.tournamentStatus === 'ended' ? 'ended' : 'open',
+      tieGroups,
+      notice: result.tournamentNotice || '',
+      finalRanking,
+    });
     return result.matches || [];
   }
 
@@ -627,8 +648,57 @@ export default function App() {
     }
   }
 
+  async function endTournament() {
+    if (!selectedMeeting || !idToken || !adminAuthenticated) return;
+    if (!window.confirm('大会を終了します。終了後は新しい試合・参加者の追加ができなくなります。よろしいですか？')) return;
+    setTournamentBusy(true);
+    setTournamentStatusMessage('');
+    try {
+      const response = await fetch(`/api/meetings/${encodeURIComponent(selectedMeeting.id)}/tournament/end`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}`, 'X-Admin-Code': adminCode.trim().toUpperCase() },
+      });
+      const result = await response.json() as { tournamentStatus?: string; tieGroupsJson?: string; tournamentNotice?: string; finalRankingJson?: string; error?: string; count?: number };
+      if (!response.ok) {
+        if (result.error === 'UNFINISHED_MATCHES') throw new Error(`未完了の試合が${result.count || ''}件あります。すべての試合を完了してから終了してください。`);
+        if (result.error === 'NO_MATCHES') throw new Error('試合記録がありません。試合を登録してから終了してください。');
+        throw new Error(result.error || '大会を終了できませんでした。');
+      }
+      let tieGroups: TournamentTieGroup[] = [];
+      try { tieGroups = JSON.parse(result.tieGroupsJson || '[]'); } catch { tieGroups = []; }
+      setTournament({ status: 'ended', tieGroups, notice: result.tournamentNotice || '', finalRanking: [] });
+      setTournamentStatusMessage('大会を終了しました。参加者全員にアプリ内で案内が表示されます。');
+      await loadMatches(adminCode.trim().toUpperCase(), 'admin');
+    } catch (error) {
+      setTournamentStatusMessage(error instanceof Error ? error.message : '大会終了に失敗しました。');
+    } finally { setTournamentBusy(false); }
+  }
+
+  async function finalizeTournament() {
+    if (!selectedMeeting || !idToken || !adminAuthenticated) return;
+    if (!window.confirm('現在入力されているスタッツで最終順位を確定します。未入力のスタッツは0として扱います。よろしいですか？')) return;
+    setTournamentBusy(true);
+    setTournamentStatusMessage('');
+    try {
+      const response = await fetch(`/api/meetings/${encodeURIComponent(selectedMeeting.id)}/tournament/finalize`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}`, 'X-Admin-Code': adminCode.trim().toUpperCase() },
+      });
+      const result = await response.json() as { tournamentStatus?: string; finalRankingJson?: string; error?: string };
+      if (!response.ok) throw new Error(result.error || '最終順位を確定できませんでした。');
+      let finalRanking: TournamentFinalRow[] = [];
+      try { finalRanking = JSON.parse(result.finalRankingJson || '[]'); } catch { finalRanking = []; }
+      setTournament(current => ({ ...current, status: 'finalized', finalRanking }));
+      setTournamentStatusMessage('最終順位を確定しました。');
+      await loadMatches(adminCode.trim().toUpperCase(), 'admin');
+    } catch (error) {
+      setTournamentStatusMessage(error instanceof Error ? error.message : '最終順位の確定に失敗しました。');
+    } finally { setTournamentBusy(false); }
+  }
+
   async function saveMatch() {
     if (!selectedMeeting || !idToken) return;
+    if (tournament.status !== 'open') { setMatchStatus('大会終了後は新しい試合を登録できません。'); return; }
     const code = currentCode();
     if (!code) {
       setMatchStatus('先に参加者用コードまたは管理用コードで認証してください。');
@@ -971,6 +1041,8 @@ export default function App() {
     setMatches([]);
     setMatchesStatus('');
     setMatchStatus('');
+    setTournament({ status: 'open', tieGroups: [], notice: '', finalRanking: [] });
+    setTournamentStatusMessage('');
     setNewMatchAwards({});
     // Keep the award options loaded from the selected meeting.
     setRecordDrafts({});
@@ -988,6 +1060,8 @@ export default function App() {
     setAdminAuthenticated(false);
     setParticipants([]);
     setMatches([]);
+    setTournament({ status: 'open', tieGroups: [], notice: '', finalRanking: [] });
+    setTournamentStatusMessage('');
   }
 
   function logoutAccess(type: AccessType) {
@@ -1164,7 +1238,19 @@ export default function App() {
     return { id: player.id, name: player.name, played, wins, losses, legsWon, legsLost,
       legRate: legTotal ? legsWon / legTotal * 100 : 0, winRate: played ? wins / played * 100 : 0,
       oneZeroOne, cricket, awardCounts };
-  }).sort((a,b) => b.winRate-a.winRate || b.legRate-a.legRate || b.wins-a.wins);
+  }).sort((a,b) => b.legRate-a.legRate || b.legsWon-a.legsWon);
+
+  const finalRankById = new Map<string, TournamentFinalRow>(tournament.finalRanking.map(row => [row.id, row] as [string, TournamentFinalRow]));
+  const preliminaryRankById = new Map<string, number>();
+  let preliminaryRank = 0;
+  playerStats.forEach((player, index) => {
+    const previous = playerStats[index - 1];
+    if (index === 0 || !previous || Math.abs(player.legRate - previous.legRate) > 1e-9 || player.legsWon !== previous.legsWon) preliminaryRank = index + 1;
+    preliminaryRankById.set(player.id, preliminaryRank);
+  });
+  const displayedPlayerStats = tournament.status === 'finalized'
+    ? [...playerStats].sort((a, b) => (finalRankById.get(a.id)?.rank ?? 999) - (finalRankById.get(b.id)?.rank ?? 999))
+    : playerStats;
 
   function safeJsonArray(value: unknown): string[] {
     try { const parsed = JSON.parse(String(value || '[]')); return Array.isArray(parsed) ? parsed.map(String) : []; }
@@ -1396,6 +1482,32 @@ export default function App() {
                 （この端末では30日間保存）
               </p>
 
+              {tournament.status !== 'open' && (
+                <section style={{ border: '1px solid #d69b36', background: '#fff8e8', padding: 14, borderRadius: 10, marginBottom: 18 }}>
+                  <strong>{tournament.status === 'finalized' ? '大会の最終順位が確定しました' : '大会終了・スタッツ入力のお願い'}</strong>
+                  {tournament.notice && <p style={{ margin: '8px 0 0', lineHeight: 1.7 }}>{tournament.notice}</p>}
+                  {tournament.status === 'ended' && tournament.tieGroups.length > 0 && <p style={{ margin: '8px 0 0', fontSize: 13, color: '#66552f' }}>該当する参加者は、試合履歴から各試合のスタッツを入力してください。入力しない場合は0として集計されます。</p>}
+                  {tournament.status === 'ended' && <button onClick={() => loadMatches()} disabled={matchesLoading} style={{ ...buttonStyle, background: '#555', marginTop: 10 }}>{matchesLoading ? '確認中...' : '大会情報を更新'}</button>}
+                </section>
+              )}
+
+              {adminAuthenticated && tournament.status === 'open' && (
+                <section style={{ border: '1px solid #bbb', padding: 14, borderRadius: 10, marginBottom: 18 }}>
+                  <h3 style={{ marginTop: 0 }}>大会管理</h3>
+                  <p style={{ fontSize: 13, color: '#666' }}>すべての試合が完了したら大会を終了してください。終了後は新しい試合・参加者の追加ができなくなります。</p>
+                  <button onClick={endTournament} disabled={tournamentBusy} style={{ ...buttonStyle, background: '#8b3d32' }}>{tournamentBusy ? '処理中...' : '大会を終了する'}</button>
+                </section>
+              )}
+
+              {adminAuthenticated && tournament.status === 'ended' && (
+                <section style={{ border: '1px solid #bbb', padding: 14, borderRadius: 10, marginBottom: 18 }}>
+                  <h3 style={{ marginTop: 0 }}>最終順位の確定</h3>
+                  <p style={{ fontSize: 13, color: '#666' }}>スタッツの入力が終わったら確定してください。未入力は0として扱います。</p>
+                  <button onClick={finalizeTournament} disabled={tournamentBusy} style={{ ...buttonStyle, background: '#176b45' }}>{tournamentBusy ? '処理中...' : '最終順位を確定する'}</button>
+                </section>
+              )}
+              {tournamentStatusMessage && <p style={{ color: tournamentStatusMessage.includes('失敗') || tournamentStatusMessage.includes('ありません') ? '#c62828' : '#16803c', fontSize: 13 }}>{tournamentStatusMessage}</p>}
+
               <section style={{
                 border: '1px solid #bbb',
                 padding: 15,
@@ -1419,7 +1531,8 @@ export default function App() {
                   onClick={addParticipant}
                   disabled={
                     participantLoading ||
-                    participants.length >= 16
+                    participants.length >= 16 ||
+                    tournament.status !== 'open'
                   }
                   style={buttonStyle}
                 >
@@ -1456,7 +1569,9 @@ export default function App() {
                 <p style={{ color: '#687386', fontSize: 12, lineHeight: 1.6, margin: '5px 0 16px' }}>
                   対戦相手と各レグの結果を入力してください。スタッツ・アワードは任意で、試合後にも入力できます。
                 </p>
-                {participants.length < 2 ? (
+                {tournament.status !== 'open' ? (
+                  <p style={{ color: '#8b3d32' }}>大会終了後のため、新しい試合は登録できません。</p>
+                ) : participants.length < 2 ? (
                   <p style={{ color: '#b3261e' }}>試合を登録するには、参加者を2人以上登録してください。</p>
                 ) : <>
                   <div style={{ marginBottom: 16 }}>
@@ -1575,7 +1690,7 @@ export default function App() {
                               ? [{id:playerAId,name:selectedPlayerA?.name || 'プレイヤーA'},{id:playerBId,name:selectedPlayerB?.name || 'プレイヤーB'}].filter(p => p.id)
                               : [...selectedTeamA, ...selectedTeamB]
                             ).map(player => <div key={player.id} style={{ marginBottom: 8 }}>
-                              <label style={{ display: 'block', fontSize: 12, marginBottom: 4 }}>{player.name}{leg.gameType === 'Cricket' ? ' MPR' : leg.gameType === 'Count Up' ? ' スタッツ' : ' 01スタッツ'}</label>
+                              <label style={{ display: 'block', fontSize: 12, marginBottom: 4 }}>{player.name}{leg.gameType === 'Cricket' ? ' Cricketスタッツ（80%）' : leg.gameType === 'Count Up' ? ' カウントアップスタッツ' : ' 01スタッツ（80%）'}</label>
                               <input type="number" min="0" step="0.01" value={matchType === 'singles' ? (player.id === playerAId ? leg.playerAStat : leg.playerBStat) : (leg.playerStats?.[player.id] || '')} onChange={event => matchType === 'singles' ? updateLeg(index, player.id === playerAId ? 'playerAStat' : 'playerBStat', event.target.value) : updatePlayerLegStat(index, player.id, event.target.value)} placeholder="未入力可" style={{ ...inputStyle, marginBottom: 0 }} />
                             </div>)}
                           </div>
@@ -1699,7 +1814,7 @@ export default function App() {
                               <strong>{names[playerIndex]}</strong>
                               {[1,2,3].filter(n => !!match[`leg${n}Game`] && !(n === 3 && !match[`leg3WinnerId`] && Number(match.aLegWins) + Number(match.bLegWins) === 2)).map(n => <div key={n} style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid #ddd' }}>
                                 <strong>第{n}レッグ・{String(match[`leg${n}Game`])}</strong>
-                                <label>{String(match[`leg${n}Game`]) === 'Cricket' ? 'MPR' : 'スタッツ'}</label>
+                                <label>{String(match[`leg${n}Game`]) === 'Cricket' ? 'Cricketスタッツ（80%）' : String(match[`leg${n}Game`]) === 'Count Up' ? 'カウントアップスタッツ' : '01スタッツ（80%）'}</label>
                                 <input type="number" min="0" step="0.01" value={draft.stats[playerId]?.[String(n)] || ''} onChange={event => updateRecordStat(match.id, playerId, String(n), event.target.value)} placeholder="未入力可" style={inputStyle} />
                                 {(selectedAwardOptions.length > 0 ? selectedAwardOptions : safeJsonArray(match.selectedAwardsJson)).length > 0 && <>
                                   <p style={{ fontSize: 13, fontWeight: 'bold' }}>アワード回数</p>
@@ -1727,7 +1842,7 @@ export default function App() {
               }}>
                 <h3 style={{ marginTop: 0 }}>成績・ランキング</h3>
                 <p style={{ fontSize: 13, color: '#666' }}>
-                  完了した試合のみ集計します。順位は試合勝率順です。
+                  完了した試合のみ集計します。順位はレグ勝率 → 勝ちレグ数 → スタッツ（独自の計算により算出）の順で決定します。
                 </p>
 
                 <p>
@@ -1738,13 +1853,13 @@ export default function App() {
                 {playerStats.length === 0 ? (
                   <p style={{ color: '#888' }}>参加者がいません。</p>
                 ) : (
-                  playerStats.map((player, index) => (
+                  displayedPlayerStats.map((player, index) => (
                     <article key={player.id} style={{
                       borderTop: '1px solid #ddd',
                       padding: '12px 0',
                     }}>
                       <strong>
-                        {index + 1}位　{player.name}
+                        {tournament.status === 'finalized' ? `${finalRankById.get(player.id)?.rank ?? index + 1}位` : `${preliminaryRankById.get(player.id) ?? index + 1}位`}　{player.name}
                       </strong>
 
                       <p style={{ margin: '6px 0', fontSize: 14 }}>
