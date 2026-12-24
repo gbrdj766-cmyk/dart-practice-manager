@@ -13,6 +13,7 @@ type Participant = {
   id: string;
   name: string;
   isSelf?: boolean;
+  accountDeleted?: boolean;
 };
 
 type CreatedAccess = {
@@ -162,7 +163,7 @@ function clearAccess(accountUid: string, meetingId: string, type: AccessType) {
   }
 }
 
-export default function App({ accountUid, displayName, idToken }: { accountUid: string; displayName: string; idToken: string }) {
+export default function App({ accountUid, displayName, idToken, onAccountBlocked }: { accountUid: string; displayName: string; idToken: string; onAccountBlocked: () => void }) {
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [title, setTitle] = useState('');
   const [createAwardOptions, setCreateAwardOptions] = useState<string[]>([]);
@@ -291,7 +292,17 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
     if (auth.currentUser?.uid !== accountUid) throw new Error('再ログインしてください。');
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${token}`);
-    return globalThis.fetch(input, { ...init, headers });
+    const response = await globalThis.fetch(input, { ...init, headers });
+    if (response.status === 401 || response.status === 403) {
+      const data = await response.clone().json().catch(() => ({})) as { error?: string };
+      if (response.status === 401 || ['ACCOUNT_DELETING', 'PRACTICE_WITHDRAWN'].includes(data.error || '')) onAccountBlocked();
+    }
+    if (response.status === 409) {
+      const data = await response.clone().json().catch(() => ({})) as { error?: string };
+      if (data.error === 'RETRY_OPERATION') throw new Error('別の端末で操作がありました。もう一度お試しください。');
+      if (data.error === 'PLAYER_ACCOUNT_DELETED') throw new Error('削除されたユーザーは新しい試合に登録できません。参加者一覧を更新してください。');
+    }
+    return response;
   }
 
   function accessHeaders(
@@ -720,7 +731,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
     const selectedA = matchType === 'singles' ? [playerAId] : teamAIds;
     const selectedB = matchType === 'singles' ? [playerBId] : teamBIds;
     const allIds = [...selectedA, ...selectedB];
-    if (allIds.some(id => !id) || new Set(allIds).size !== allIds.length) {
+    if (allIds.some(id => !id || !participants.some(p => p.id === id && !p.accountDeleted)) || new Set(allIds).size !== allIds.length) {
       setMatchStatus(matchType === 'singles'
         ? '対戦する2人を選択してください。'
         : '重複しない4人をA・B各チームに選択してください。');
@@ -1292,6 +1303,8 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
     }).filter(opponent => opponent.played > 0);
   }
 
+  const activeParticipants = participants.filter(player => !player.accountDeleted);
+
   function participantLabel(player: Participant) {
     if (player.isSelf) return `${player.name}（自分）`;
     return participants.filter(p => p.name === player.name).length > 1
@@ -1537,7 +1550,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                 <h3 style={{ marginTop: 0 }}>参加者登録・一覧</h3>
 
                 <p style={{ fontSize: 13, color: '#666' }}>
-                  登録済み参加者：{participants.length}/16人
+                  登録済み参加者：{activeParticipants.length}/16人
                 </p>
 
                 {participants.some(player => player.isSelf) ? (
@@ -1545,7 +1558,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                 ) : (
                   <button
                     onClick={() => void addParticipant()}
-                    disabled={participantLoading || participants.length >= 16 || tournament.status !== 'open'}
+                    disabled={participantLoading || activeParticipants.length >= 16 || tournament.status !== 'open'}
                     style={buttonStyle}
                   >
                     {participantLoading ? '登録中...' : `${displayName} として参加する`}
@@ -1564,7 +1577,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                     />
                     <button
                       onClick={() => void addParticipant(true)}
-                      disabled={participantLoading || participants.length >= 16 || tournament.status !== 'open'}
+                      disabled={participantLoading || activeParticipants.length >= 16 || tournament.status !== 'open'}
                       style={buttonStyle}
                     >未連携の参加者を登録</button>
                   </details>
@@ -1602,7 +1615,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                 </p>
                 {tournament.status !== 'open' ? (
                   <p style={{ color: '#8b3d32' }}>大会終了後のため、新しい試合は登録できません。</p>
-                ) : participants.length < 2 ? (
+                ) : activeParticipants.length < 2 ? (
                   <p style={{ color: '#b3261e' }}>試合を登録するには、参加者を2人以上登録してください。</p>
                 ) : <>
                   <div style={{ marginBottom: 16 }}>
@@ -1612,7 +1625,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                         <button
                           type="button"
                           key={option.value}
-                          disabled={option.value === 'doubles' && participants.length < 4}
+                          disabled={option.value === 'doubles' && activeParticipants.length < 4}
                           onClick={() => setMatchType(option.value)}
                           style={{
                             width: '100%', padding: '12px 8px', borderRadius: 9,
@@ -1620,7 +1633,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                             background: matchType === option.value ? '#eaf3fb' : '#fff',
                             color: matchType === option.value ? '#14558b' : '#344054',
                             fontSize: 14, fontWeight: matchType === option.value ? 700 : 500,
-                            opacity: option.value === 'doubles' && participants.length < 4 ? 0.45 : 1,
+                            opacity: option.value === 'doubles' && activeParticipants.length < 4 ? 0.45 : 1,
                           }}
                         >{option.label}</button>
                       ))}
@@ -1633,12 +1646,12 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                       <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>プレイヤー A</label>
                       <select value={playerAId} onChange={event => { setPlayerAId(event.target.value); if (event.target.value === playerBId) setPlayerBId(''); }} style={{ ...inputStyle, marginBottom: 12, background: '#fff' }}>
                         <option value="">選手を選択してください</option>
-                        {participants.map(player => <option key={player.id} value={player.id}>{participantLabel(player)}</option>)}
+                        {activeParticipants.map(player => <option key={player.id} value={player.id}>{participantLabel(player)}</option>)}
                       </select>
                       <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>プレイヤー B</label>
                       <select value={playerBId} onChange={event => setPlayerBId(event.target.value === playerAId ? '' : event.target.value)} style={{ ...inputStyle, marginBottom: 0, background: '#fff' }}>
                         <option value="">選手を選択してください</option>
-                        {participants.filter(player => player.id !== playerAId).map(player => <option key={player.id} value={player.id}>{participantLabel(player)}</option>)}
+                        {activeParticipants.filter(player => player.id !== playerAId).map(player => <option key={player.id} value={player.id}>{participantLabel(player)}</option>)}
                       </select>
                     </> : <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 10px' }}>
                       {[{label:'チームA・1人目', values:teamAIds, setter:setTeamAIds, index:0},{label:'チームA・2人目', values:teamAIds, setter:setTeamAIds, index:1},{label:'チームB・1人目', values:teamBIds, setter:setTeamBIds, index:0},{label:'チームB・2人目', values:teamBIds, setter:setTeamBIds, index:1}].map(item => (
@@ -1646,7 +1659,7 @@ export default function App({ accountUid, displayName, idToken }: { accountUid: 
                           <label style={{ display: 'block', fontSize: 12, color: '#596579', marginBottom: 5 }}>{item.label}</label>
                           <select value={item.values[item.index]} onChange={event => item.setter(current => current.map((value,i) => i === item.index ? event.target.value : value))} style={{ ...inputStyle, background: '#fff' }}>
                             <option value="">選手を選択</option>
-                            {participants.filter(player => !selectedDoublesIds.includes(player.id) || item.values[item.index] === player.id).map(player => <option key={player.id} value={player.id}>{participantLabel(player)}</option>)}
+                            {activeParticipants.filter(player => !selectedDoublesIds.includes(player.id) || item.values[item.index] === player.id).map(player => <option key={player.id} value={player.id}>{participantLabel(player)}</option>)}
                           </select>
                         </div>
                       ))}
