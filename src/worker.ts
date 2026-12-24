@@ -14,7 +14,7 @@ type FirestoreDocument = {
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
   });
 }
 
@@ -109,7 +109,9 @@ async function firestoreRequest(
   );
 }
 
-async function verifyFirebaseToken(token: string): Promise<{ uid: string } | null> {
+type VerifiedAccount = { uid: string; displayName: string };
+
+async function verifyFirebaseToken(token: string): Promise<VerifiedAccount | null> {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
@@ -124,6 +126,11 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       iss: string;
       exp: number;
       iat: number;
+      auth_time: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      firebase?: { sign_in_provider?: string };
     };
 
     const now = Date.now() / 1000;
@@ -132,10 +139,17 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       header.alg !== 'RS256' ||
       payload.aud !== PROJECT_ID ||
       payload.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
-      !payload.sub ||
+      typeof payload.sub !== 'string' ||
+      !payload.sub || payload.sub.length > 128 ||
       payload.sub !== payload.sub.trim() ||
-      payload.exp <= now ||
-      payload.iat > now + 60
+      !Number.isFinite(payload.exp) || payload.exp <= now ||
+      !Number.isFinite(payload.iat) || payload.iat > now + 60 ||
+      !Number.isFinite(payload.auth_time) || payload.auth_time > now + 60 ||
+      typeof payload.email !== 'string' || !payload.email ||
+      payload.email_verified !== true ||
+      payload.firebase?.sign_in_provider !== 'password' ||
+      typeof payload.name !== 'string' || !payload.name.trim() ||
+      payload.name.trim().length > 20
     ) return null;
 
     const keysResponse = await fetch(
@@ -164,16 +178,26 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       toArrayBuffer(new TextEncoder().encode(`${parts[0]}.${parts[1]}`))
     );
 
-    return valid ? { uid: payload.sub } : null;
+    return valid ? { uid: payload.sub, displayName: payload.name.trim() } : null;
   } catch {
     return null;
   }
 }
 
-async function authenticatedUid(request: Request): Promise<string | null> {
+async function authenticatedAccount(request: Request): Promise<VerifiedAccount | null> {
   const authorization = request.headers.get('Authorization') || '';
   if (!authorization.startsWith('Bearer ')) return null;
-  return (await verifyFirebaseToken(authorization.slice(7)))?.uid || null;
+  return verifyFirebaseToken(authorization.slice(7));
+}
+
+async function authenticatedUid(request: Request): Promise<string | null> {
+  return (await authenticatedAccount(request))?.uid || null;
+}
+
+// A stable, meeting-specific identifier avoids duplicate registrations across devices
+// without exposing a user's shared authentication UID to other participants.
+async function memberId(meetingId: string, uid: string): Promise<string> {
+  return 'member-' + await hashValue(JSON.stringify([meetingId, uid]));
 }
 
 async function hashValue(value: string): Promise<string> {
@@ -386,8 +410,8 @@ async function handleParticipants(
   env: Env,
   meetingId: string
 ): Promise<Response> {
-  const uid = await authenticatedUid(request);
-  if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
+  const account = await authenticatedAccount(request);
+  if (!account) return json({ error: 'UNAUTHORIZED' }, 401);
 
   const token = await getGoogleAccessToken(env);
   const meeting = await getMeeting(token, meetingId);
@@ -407,51 +431,51 @@ async function handleParticipants(
     };
 
     return json({
-      participants: (result.documents || []).map(doc => ({
-        id: documentId(doc),
-        name: readFields(doc).name,
-      })),
+      participants: (result.documents || []).map(doc => {
+        const data = readFields(doc);
+        return { id: documentId(doc), name: data.name, isSelf: data.accountUid === account.uid };
+      }),
     });
   }
 
   if (request.method === 'POST') {
     if (meeting.tournamentStatus && meeting.tournamentStatus !== 'open') return json({ error: 'TOURNAMENT_CLOSED' }, 409);
-    const body = await request.json() as { name?: string };
-    const name = body.name?.trim();
-
-    if (!name || name.length > 20) {
-      return json({ error: 'INVALID_PARTICIPANT_NAME' }, 400);
+    const body = await request.json() as { name?: string; self?: boolean; guest?: boolean };
+    const self = body.self === true && body.guest !== true;
+    if (!self && (body.guest !== true || access !== 'admin')) {
+      return json({ error: 'SELF_REGISTRATION_REQUIRED' }, 403);
     }
+    // Never accept a client-provided name or UID for a linked participant.
+    const name = self ? account.displayName : typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 20) return json({ error: 'INVALID_PARTICIPANT_NAME' }, 400);
 
+    const id = self ? await memberId(meetingId, account.uid) : crypto.randomUUID();
     const existing = await listCollection(token, path);
-
-    if (existing.length >= 16) {
-      return json({ error: 'PARTICIPANT_LIMIT_REACHED' }, 400);
+    if (self) {
+      const registered = existing.find(doc => readFields(doc).accountUid === account.uid);
+      if (registered) return json({ participant: { id: documentId(registered), name: readFields(registered).name, isSelf: true } });
     }
-
-    if (existing.some(doc =>
-      String(readFields(doc).name).toLowerCase() === name.toLowerCase()
-    )) {
+    if (existing.length >= 16) return json({ error: 'PARTICIPANT_LIMIT_REACHED' }, 400);
+    if (!self && existing.some(doc => String(readFields(doc).name).toLowerCase() === name.toLowerCase())) {
       return json({ error: 'DUPLICATE_PARTICIPANT' }, 409);
     }
 
-    const id = crypto.randomUUID();
-    const response = await firestoreRequest(
-      token,
-      `${path}?documentId=${encodeURIComponent(id)}`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          fields: fields({
-            name,
-            createdAt: new Date().toISOString(),
-          }),
-        }),
+    const data = { name, createdAt: new Date().toISOString(), ...(self ? { accountUid: account.uid } : {}) };
+    const response = await firestoreRequest(token, `${path}?documentId=${encodeURIComponent(id)}`, {
+      method: 'POST', body: JSON.stringify({ fields: fields(data) }),
+    });
+    if (!response.ok) {
+      // Concurrent retries from two devices must not create a second participant.
+      if (self && response.status === 409) {
+        const prior = await firestoreRequest(token, `${path}/${encodeURIComponent(id)}`);
+        if (prior.ok) {
+          const registered = readFields(await prior.json() as FirestoreDocument);
+          if (registered.accountUid === account.uid) return json({ participant: { id, name: registered.name, isSelf: true } });
+        }
       }
-    );
-
-    if (!response.ok) return json({ error: 'PARTICIPANT_SAVE_FAILED' }, 500);
-    return json({ participant: { id, name } }, 201);
+      return json({ error: 'PARTICIPANT_SAVE_FAILED' }, 500);
+    }
+    return json({ participant: { id, name, isSelf: self } }, 201);
   }
 
   return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
@@ -727,6 +751,17 @@ async function handleMatches(
       ? JSON.parse(String(current.teamBIdsJson || '[]')) : [String(current.playerBId || '')];
     const allIds = [...teamA, ...teamB].filter(Boolean);
     if (Object.keys(records).some(id => !allIds.includes(id))) return json({ error: 'PLAYER_NOT_IN_MATCH' }, 400);
+    if (access !== 'admin') {
+      if (meeting.tournamentStatus === 'finalized') return json({ error: 'TOURNAMENT_CLOSED' }, 409);
+      const ownId = await memberId(meetingId, uid);
+      if (!allIds.includes(ownId) || Object.keys(records).length !== 1 || !Object.hasOwn(records, ownId)) {
+        return json({ error: 'OWN_RECORD_ONLY' }, 403);
+      }
+      const participant = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}/participants/${encodeURIComponent(ownId)}`);
+      if (!participant.ok || readFields(await participant.json() as FirestoreDocument).accountUid !== uid) {
+        return json({ error: 'OWN_RECORD_ONLY' }, 403);
+      }
+    }
     let selectedAwards: string[] = [];
     try { selectedAwards = JSON.parse(String(meeting.selectedAwardsJson || current.selectedAwardsJson || '[]')); } catch { selectedAwards = []; }
     const update: Record<string, unknown> = {};
