@@ -32,6 +32,8 @@ function errorMessage(error: unknown) {
     'auth/operation-not-allowed': 'メール認証の利用設定が完了していません。管理者にお問い合わせください。',
     'auth/requires-recent-login': '安全のため再ログインしてからお試しください。',
     'auth/user-disabled': 'このアカウントは利用できません。',
+    PREVIEW_TEST_ACCOUNT_REQUIRED: 'テスト用アカウント（メールアドレスの@直前に+dart-preview-1などを付けたもの）を使用してください。',
+    PREVIEW_PRODUCTION_ACCOUNT: '本番の記録に紐付いているアカウントはテスト環境では使えません。',
     SESSION_INVALID: 'ログイン状態が無効です。再ログインしてください。',
     RECENT_LOGIN_REQUIRED: '本人確認の有効時間を過ぎました。もう一度パスワードを入力してください。',
     AUTH_MANAGEMENT_UNAVAILABLE: '認証サーバーの管理設定を確認できません。管理者にお問い合わせください。',

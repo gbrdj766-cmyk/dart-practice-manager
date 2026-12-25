@@ -28,7 +28,7 @@ async function jwt(claims = {}) {
   const now = Math.floor(Date.now() / 1000);
   const uid = claims.sub || 'person-1';
   if (!authUsers.has(uid) && !deletedUsers.has(uid)) authUsers.set(uid, {
-    localId: uid, emailVerified: true, displayName: claims.name || 'Player A', validSince: '0',
+    localId: uid, email: claims.email || 'test@example.invalid', emailVerified: true, displayName: claims.name || 'Player A', validSince: '0',
   });
   const header = b64(JSON.stringify({ alg: 'RS256', kid: 'test-key' }));
   const payload = b64(JSON.stringify({ aud: projectId, iss: `https://securetoken.google.com/${projectId}`, sub: 'person-1', exp: now + 3600, iat: now, auth_time: now - 5, name: 'Player A', email: 'test@example.invalid', email_verified: true, firebase: { sign_in_provider: 'password' }, ...claims }));
@@ -36,10 +36,10 @@ async function jwt(claims = {}) {
   return `${data}.${b64(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', keyPair.privateKey, new TextEncoder().encode(data)))}`;
 }
 
-async function call(path, { token, claims, method = 'GET', body, admin = false } = {}) {
-  const headers = new Headers({ 'Content-Type': 'application/json', [admin ? 'X-Admin-Code' : 'X-Participant-Code']: admin ? adminCode : participantCode });
+async function call(path, { token, claims, method = 'GET', body, admin = false, code, environment = env } = {}) {
+  const headers = new Headers({ 'Content-Type': 'application/json', [admin ? 'X-Admin-Code' : 'X-Participant-Code']: code || (admin ? adminCode : participantCode) });
   if (token !== null) headers.set('Authorization', `Bearer ${token || await jwt(claims)}`);
-  const result = await worker.fetch(new Request(`https://test.invalid${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }), env);
+  const result = await worker.fetch(new Request(`https://test.invalid${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }), environment);
   return { status: result.status, body: await result.json() };
 }
 
@@ -48,6 +48,7 @@ before(async () => {
   publicJwk = { ...await crypto.subtle.exportKey('jwk', keyPair.publicKey), kid: 'test-key' };
   const pem = Buffer.from(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
   env = {
+    DART_PREVIEW_MODE: '0',
     GOOGLE_SERVICE_ACCOUNT_JSON_V2: { get: async () => JSON.stringify({ client_email: 'test@example.invalid', private_key: `-----BEGIN PRIVATE KEY-----\n${pem}\n-----END PRIVATE KEY-----` }) },
     DART_MASTER_KEY: { get: async () => 'test' },
     ASSETS: { fetch: async () => response({}, 404) },
@@ -89,7 +90,9 @@ before(async () => {
       return response({ documents: all.slice(offset, offset + size), ...(offset + size < all.length ? { nextPageToken: String(offset + size) } : {}) });
     }
     if (method === 'POST' && path === ':runQuery') {
-      return response([...docs.entries()].filter(([p]) => /^\/meetings\/[^/]+$/.test(p)).map(([,document])=>({document})));
+      const collection = JSON.parse(init.body).structuredQuery.from[0].collectionId;
+      assert.ok(['meetings', 'previewPracticeMeetings'].includes(collection));
+      return response([...docs.entries()].filter(([p]) => p.startsWith('/' + collection + '/') && p.split('/').length === 3).map(([,document])=>({document})));
     }
     if (method === 'POST' && path === ':commit') {
       const { writes } = JSON.parse(init.body);
@@ -306,4 +309,56 @@ test('deletion fails safely if tournament cleanup has not been implemented', asy
   docs.set(path+'/tournamentLinks/t1',doc(path+'/tournamentLinks/t1',encodeFields({tournamentId:'t1'})));
   assert.equal((await call('/api/account/delete',{method:'POST',claims:{sub:uid}})).body.error,'TOURNAMENT_CLEANUP_REQUIRED');
   assert.ok(authUsers.has(uid));
+});
+
+test('preview requires an explicit configured mode and test email', async () => {
+  const environment = { ...env, DART_PREVIEW_MODE: '1' };
+  assert.equal((await call('/api/health', { environment: {...env, DART_PREVIEW_MODE: undefined} })).body.error, 'ENVIRONMENT_NOT_CONFIGURED');
+  assert.equal((await call('/api/health', { environment })).body.environment, 'preview');
+  assert.equal((await call('/api/account/status', { environment, claims:{sub: 'not-a-test-account'} })).body.error, 'PREVIEW_TEST_ACCOUNT_REQUIRED');
+});
+
+test('preview uses isolated meetings and account state; deletion anonymizes only preview', async () => {
+  const environment = { ...env, DART_PREVIEW_MODE: '1' };
+  const claims = { sub:'preview-owner', email:'tester+dart-preview-1@example.invalid' };
+  const productionBefore = new Map([...docs].filter(([path]) => /^\/(meetings|sharedAccountStates)\//.test(path)).map(([p,d])=>[p,structuredClone(d)]));
+  assert.deepEqual((await call('/api/meetings',{environment,claims})).body.meetings,[]);
+  assert.equal((await call('/api'+base+'/participants',{environment,claims})).body.error,'MEETING_NOT_FOUND');
+  const created = await call('/api/meetings',{environment,claims,method:'POST',body:{title:'Preview test'}});
+  assert.equal(created.status,200);
+  const mid=created.body.meeting.id;
+  const pp='/previewPracticeMeetings/'+mid;
+  assert.ok(docs.has(pp));
+  const joined=await call('/api/meetings/'+mid+'/participants',{environment,claims,method:'POST',body:{self:true},code:created.body.participantCode});
+  assert.equal(joined.status,201);
+  const pid=joined.body.participant.id;
+  const match=pp+'/matches/preview-match';
+  docs.set(match, doc(match, encodeFields({playerAId:pid,playerAName:'Player A',playerBId:'guest',playerBName:'Guest',aLegWins:2,bLegWins:0})));
+  const sp=(await statePath(claims.sub)).replace('/sharedAccountStates/','/previewPracticeAccountStates/');
+  assert.ok(docs.has(sp));
+  let done=false;
+  for(let i=0;i<12;i++){
+    const step=await call('/api/account/delete',{environment,claims,method:'POST'});
+    assert.equal(step.status,200,JSON.stringify(step.body));
+    if(step.body.done){done=true;break;}
+  }
+  assert.ok(done);
+  assert.equal(docs.get(pp+'/participants/'+pid).fields.name.stringValue,DELETED_NAME);
+  assert.equal(docs.get(match).fields.playerAName.stringValue,DELETED_NAME);
+  assert.equal(docs.get(match).fields.aLegWins.integerValue,'2');
+  assert.ok(deletedUsers.has(claims.sub));
+  assert.deepEqual(new Map([...docs].filter(([path])=>/^\/(meetings|sharedAccountStates)\//.test(path))),productionBefore);
+});
+
+test('preview refuses an account linked to production even with a test email', async () => {
+  const claims={sub:'preview-production-linked',email:'tester+dart-preview-2@example.invalid'};
+  const path=await statePath(claims.sub);
+  docs.set(path,doc(path,encodeFields({lastPracticeLinkAt:'existing'})));
+  const saved=structuredClone(docs.get(path));
+  const environment={...env,DART_PREVIEW_MODE:'1'};
+  const result=await call('/api/account/delete',{environment,claims,method:'POST'});
+  assert.equal(result.status,403);
+  assert.equal(result.body.error,'PREVIEW_PRODUCTION_ACCOUNT');
+  assert.ok(authUsers.has(claims.sub));
+  assert.deepEqual(docs.get(path),saved);
 });

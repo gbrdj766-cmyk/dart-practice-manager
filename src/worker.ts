@@ -5,11 +5,40 @@ interface Env {
   GOOGLE_SERVICE_ACCOUNT_JSON_V2: { get(): Promise<string> };
   DART_MASTER_KEY: { get(): Promise<string> };
   ASSETS: { fetch(request: Request): Promise<Response> };
+  DART_PREVIEW_MODE?: string;
 }
 
 const PROJECT_ID = 'dart-01-8cea6';
 
 type FirestoreDocument = StoredDocument;
+type GoogleAccess = { value: string; preview: boolean };
+
+function previewPath(path: string, preview: boolean): string {
+  if (!preview) return path;
+  const mapped = path.replace(/^\/meetings(?=\/|\?|$)/, '/previewPracticeMeetings')
+    .replace(/^\/sharedAccountStates(?=\/|\?|$)/, '/previewPracticeAccountStates');
+  if (mapped === path) throw new Error('PREVIEW_PATH_NOT_ALLOWED');
+  return mapped;
+}
+
+function mapDocumentName(name: string, preview: boolean): string {
+  if (!preview) return name;
+  const prefix = 'projects/' + PROJECT_ID + '/databases/(default)/documents';
+  if (!name.startsWith(prefix + '/')) throw new Error('PREVIEW_PATH_NOT_ALLOWED');
+  return prefix + previewPath(name.slice(prefix.length), true);
+}
+
+function normalizePreviewDocument(doc: StoredDocument, preview: boolean): StoredDocument {
+  if (!preview || !doc.name) return doc;
+  return { ...doc, name: doc.name
+    .replace('/documents/previewPracticeMeetings/', '/documents/meetings/')
+    .replace('/documents/previewPracticeAccountStates/', '/documents/sharedAccountStates/') };
+}
+
+function previewEmail(email: unknown): boolean {
+  return typeof email === 'string' && /\+dart-preview-[0-9]+@[^@]+$/i.test(email);
+}
+
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -37,9 +66,11 @@ function bytesToBase64Url(bytes: Uint8Array): string {
 }
 
 const accessTokenCache = new WeakMap<Env, { token: string; expiration: number }>();
-async function getGoogleAccessToken(env: Env): Promise<string> {
+async function getGoogleAccessToken(env: Env): Promise<GoogleAccess> {
+  if (env.DART_PREVIEW_MODE !== '0' && env.DART_PREVIEW_MODE !== '1') throw new Error('ENVIRONMENT_NOT_CONFIGURED');
+  const preview = env.DART_PREVIEW_MODE === '1';
   const cached = accessTokenCache.get(env);
-  if (cached && cached.expiration > Date.now() + 60_000) return cached.token;
+  if (cached && cached.expiration > Date.now() + 60_000) return { value: cached.token, preview };
   const raw = await env.GOOGLE_SERVICE_ACCOUNT_JSON_V2.get();
   const serviceAccount = JSON.parse(raw) as {
     client_email: string;
@@ -94,20 +125,36 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   const received = await response.json() as { access_token: string; expires_in?: number };
   if (!received.access_token) throw new Error('GOOGLE_AUTH_FAILED');
   accessTokenCache.set(env, { token: received.access_token, expiration: Date.now() + (received.expires_in || 3600) * 1000 });
-  return received.access_token;
+  return { value: received.access_token, preview };
 }
 
 async function firestoreRequest(
-  token: string,
+  token: GoogleAccess,
   path: string,
   options: RequestInit = {}
 ): Promise<Response> {
+  if (token.preview) {
+    if (path === ':runQuery') {
+      const body = JSON.parse(String(options.body));
+      if (body.structuredQuery?.from?.length !== 1 || body.structuredQuery.from[0].collectionId !== 'meetings') throw new Error('PREVIEW_QUERY_NOT_ALLOWED');
+      body.structuredQuery.from[0].collectionId = 'previewPracticeMeetings';
+      options = { ...options, body: JSON.stringify(body) };
+    } else if (path === ':commit') {
+      const body = JSON.parse(String(options.body)) as { writes: Array<{ update?: { name: string }; delete?: string }> };
+      for (const write of body.writes) {
+        if (write.update) write.update.name = mapDocumentName(write.update.name, true);
+        else if (write.delete) write.delete = mapDocumentName(write.delete, true);
+        else throw new Error('PREVIEW_WRITE_NOT_ALLOWED');
+      }
+      options = { ...options, body: JSON.stringify(body) };
+    } else path = previewPath(path, true);
+  }
   return fetch(
     `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents${path}`,
     {
       ...options,
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${token.value}`,
         'Content-Type': 'application/json',
         ...options.headers,
       },
@@ -115,7 +162,7 @@ async function firestoreRequest(
   );
 }
 
-type VerifiedAccount = { uid: string; displayName: string; authTime: number };
+type VerifiedAccount = { uid: string; displayName: string; authTime: number; email: string };
 
 async function verifyFirebaseToken(token: string): Promise<VerifiedAccount | null> {
   try {
@@ -184,23 +231,23 @@ async function verifyFirebaseToken(token: string): Promise<VerifiedAccount | nul
       toArrayBuffer(new TextEncoder().encode(`${parts[0]}.${parts[1]}`))
     );
 
-    return valid ? { uid: payload.sub, displayName: payload.name.trim(), authTime: payload.auth_time } : null;
+    return valid ? { uid: payload.sub, displayName: payload.name.trim(), authTime: payload.auth_time, email: payload.email } : null;
   } catch {
     return null;
   }
 }
 
-type RequestAccount = { account: VerifiedAccount; token: string; store: Store; path: string; state: StoredDocument | null };
+type RequestAccount = { account: VerifiedAccount; token: GoogleAccess; store: Store; path: string; state: StoredDocument | null };
 const requestAccounts = new WeakMap<Request, RequestAccount>();
 
-async function readDocument(token: string, path: string): Promise<StoredDocument | null> {
+async function readDocument(token: GoogleAccess, path: string): Promise<StoredDocument | null> {
   const response = await firestoreRequest(token, path);
   if (response.status === 404) return null;
   if (!response.ok) throw new Error('DOCUMENT_READ_FAILED');
-  return await response.json() as StoredDocument;
+  return normalizePreviewDocument(await response.json() as StoredDocument, token.preview);
 }
 
-async function collectionPage(token: string, path: string, pageSize: number, pageToken?: string) {
+async function collectionPage(token: GoogleAccess, path: string, pageSize: number, pageToken?: string) {
   const params = new URLSearchParams({ pageSize: String(pageSize), orderBy: '__name__' });
   if (pageToken) params.set('pageToken', pageToken);
   const response = await firestoreRequest(token, `${path}?${params}`);
@@ -209,10 +256,10 @@ async function collectionPage(token: string, path: string, pageSize: number, pag
     throw new Error('COLLECTION_LIST_FAILED');
   }
   const result = await response.json() as { documents?: StoredDocument[]; nextPageToken?: string };
-  return { documents: result.documents || [], nextPageToken: result.nextPageToken };
+  return { documents: (result.documents || []).map(doc => normalizePreviewDocument(doc, token.preview)), nextPageToken: result.nextPageToken };
 }
 
-async function commitWrites(token: string, writes: Write[]): Promise<boolean> {
+async function commitWrites(token: GoogleAccess, writes: Write[]): Promise<boolean> {
   const response = await firestoreRequest(token, ':commit', { method: 'POST', body: JSON.stringify({ writes }) });
   if (response.ok) return true;
   const result = await response.json().catch(() => ({})) as { error?: { status?: string } };
@@ -220,14 +267,14 @@ async function commitWrites(token: string, writes: Write[]): Promise<boolean> {
   throw new Error('DATABASE_WRITE_FAILED');
 }
 
-function makeStore(token: string): Store {
+function makeStore(token: GoogleAccess): Store {
   return {
     get: path => readDocument(token, path),
     page: (path, size, cursor) => collectionPage(token, path, size, cursor),
     commit: writes => commitWrites(token, writes),
     auth: (action, body) => fetch(`https://identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts:${action}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token.value}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
   };
@@ -238,22 +285,25 @@ async function authorizeRequest(request: Request, env: Env): Promise<RequestAcco
   if (!authorization.startsWith('Bearer ')) return null;
   const account = await verifyFirebaseToken(authorization.slice(7));
   if (!account) return null;
+  if (env.DART_PREVIEW_MODE === '1' && !previewEmail(account.email)) throw new Error('PREVIEW_TEST_ACCOUNT_REQUIRED');
   const token = await getGoogleAccessToken(env);
   const store = makeStore(token);
   // Checking the current Firebase account on every protected request also
   // rejects JWTs issued before password changes, revocation or account deletion.
   const result = await store.auth('lookup', { localId: [account.uid] });
   if (!result.ok) throw new Error('AUTH_MANAGEMENT_UNAVAILABLE');
-  const { users } = await result.json() as { users?: Array<{ localId?: string; disabled?: boolean; emailVerified?: boolean; displayName?: string; validSince?: string }> };
+  const { users } = await result.json() as { users?: Array<{ localId?: string; disabled?: boolean; email?: string; emailVerified?: boolean; displayName?: string; validSince?: string }> };
   const user = users?.find(user => user.localId === account.uid);
   const since = Number(user?.validSince || 0);
   // Equality is rejected too, covering sessions authenticated in the same
   // second as revocation. A fresh login the following second is accepted.
   if (!user || user.disabled || user.emailVerified !== true || !Number.isFinite(since) || (since > 0 && account.authTime <= since)) return null;
+  if (token.preview && (!previewEmail(user.email) || user.email?.toLowerCase() !== account.email.toLowerCase())) throw new Error('PREVIEW_TEST_ACCOUNT_REQUIRED');
   const name = String(user.displayName || '').trim();
   if (!name || name.length > 20) return null;
   account.displayName = name;
   const path = await statePath(account.uid);
+  if (token.preview && await readDocument({ ...token, preview: false }, path)) throw new Error('PREVIEW_PRODUCTION_ACCOUNT');
   const state = await store.get(path);
   return { account, token, store, path, state };
 }
@@ -285,6 +335,13 @@ async function handleAccount(request: Request, path: string): Promise<Response> 
       if (accountState(state) === 'deleting') return json({ error: 'ACCOUNT_DELETING' }, 409);
       const saved = await withdrawPractice(store, ctx.path, state);
       return saved ? json({ state: 'withdrawn' }) : json({ error: 'RETRY_OPERATION' }, 409);
+    }
+    // Auth is shared across preview and production: a preview must never delete
+    // a UID which has a production account state or linked records.
+    if (ctx.token.preview) {
+      const production = { ...ctx.token, preview: false };
+      const productionState = await readDocument(production, ctx.path);
+      if (productionState) return json({ error: 'PREVIEW_PRODUCTION_ACCOUNT' }, 403);
     }
     return json(await deleteAccountStep(store, ctx.path, state, account.uid));
   }
@@ -351,7 +408,7 @@ function documentId(document: { name?: string }): string {
 }
 
 async function getMeeting(
-  token: string,
+  token: GoogleAccess,
   meetingId: string
 ): Promise<Record<string, unknown> | null> {
   const response = await firestoreRequest(
@@ -366,7 +423,7 @@ async function getMeeting(
   return { ...readFields(document), _document: document };
 }
 
-async function listCollection(token: string, path: string): Promise<FirestoreDocument[]> {
+async function listCollection(token: GoogleAccess, path: string): Promise<FirestoreDocument[]> {
   const docs: FirestoreDocument[] = [];
   let cursor: string | undefined;
   do {
@@ -1161,6 +1218,7 @@ export default {
           ok: true,
           authentication: 'connected',
           firestore: 'connected',
+          environment: token.preview ? 'preview' : 'production',
         });
       }
 
@@ -1268,9 +1326,8 @@ export default {
 
       return env.ASSETS.fetch(request);
     } catch (error) {
-      return json({
-        error: error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'INTERNAL_ERROR',
-      }, 500);
+      const code = error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'INTERNAL_ERROR';
+      return json({ error: code }, ['PREVIEW_TEST_ACCOUNT_REQUIRED', 'PREVIEW_PRODUCTION_ACCOUNT'].includes(code) ? 403 : 500);
     }
   },
 };

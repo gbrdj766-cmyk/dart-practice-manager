@@ -31,10 +31,17 @@
 - Firebase コンソールの Authentication > Sign-in method でメール/パスワード方式を有効化済み（利用者からの報告。実環境での認証テストは未実施）。
 - Firebase Auth の承認済みドメインに運用・テスト用ドメインが登録されていること。
 - Web SDK の公開設定値は src/firebase.ts に登録済み。ビルド環境の VITE_FIREBASE_* があればそちらが優先されるため、設定済みの値は同一プロジェクトを指すことを確認する。Analytics やクライアント Firestore SDK は利用しない。サーバーのシークレットをコードへ書かない。
-- Worker の既存サービスアカウントに Auth ユーザーの取得・更新・削除を許可する IAM 権限があること（Firebase Authentication Admin または同等の必要権限）。権限がない場合、保護 API は失敗を返す。
+- Worker の既存サービスアカウントに Auth ユーザーの取得・更新・削除を許可する IAM 権限があること（Firebase Authentication Admin または同等の必要権限）。利用者が dart-worker サービスアカウントへのロール追加を実施したと報告。実際の認証管理 API 呼び出しはプレビューで確認する。権限がない場合、保護 API は失敗を返す。
 - Firestore の現在のルールが全ドキュメントへのクライアント直接読み書きを拒否することを確認済み（利用者が提示した管理画面）。Worker のサービスアカウントを経由してアクセスする。既存の本番ルールは変更していない。
 - まず開発環境で登録・認証メール・ログイン・複数端末利用・試合入力・集計・全端末失効・退会・削除再開を確認する。削除は専用テストアカウントのみで行う。
 - 新たな有料サービスは追加していない。ただし保護 API の Auth 照会、共通状態読み出しなどのリクエストが増えるため、実環境で無料枠の消費を確認してから本番に反映する。
+
+## Cloudflare プレビュー
+- Cloudflare の Production branch は main、Builds for Preview branches はオン、Preview command は npx wrangler preview であることを管理画面の画像で確認済み。
+- wrangler.jsonc の previews で明示的なモードと Secrets Store の既存参照を設定する。通常のデプロイは DART_PREVIEW_MODE=0、プレビューは 1。未設定時は API による保存を行わない。
+- プレビューの Firestore データは previewPracticeMeetings、previewPracticeAccountStates に分離し、本番の meetings / sharedAccountStates を変更しない。本番の個人紐付け状態の有無だけを確認して本番利用中のアカウントを拒否する。
+- Firebase Auth 自体は同じプロジェクトのため、プレビューでは @ の直前に +dart-preview-1、+dart-preview-2 のような文字列がある専用メールアドレス（別 UID）だけを認証する。日常利用用のアカウントでは削除テストしない。メールアドレス変更テストもプレビュー専用の別アドレスを使う。
+- GitHub への保存後、Cloudflare のビルド成功と専用プレビュー URL の /api/health にて environment が preview と表示されることを確認する。その後に実環境認証・試合入力・匿名化を確認する。本番の main にマージするのはこれらの確認後。
 
 ## 初期リリース後
 - ログイン端末一覧、端末別失効、新端末ログインメール
