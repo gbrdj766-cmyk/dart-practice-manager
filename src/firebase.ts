@@ -18,3 +18,6 @@ if (firebaseConfig.projectId !== 'dart-01-8cea6') {
 }
 
 export const auth = getAuth(initializeApp(firebaseConfig));
+
+// Use Japanese for Firebase verification, password reset, and email-change actions.
+auth.languageCode = "ja";
