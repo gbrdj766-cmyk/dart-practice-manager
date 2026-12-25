@@ -1,20 +1,49 @@
+import { accountState, create, deleteAccountStep, linkedParticipantId, patch, practiceLinkWrites, statePath, withdrawPractice } from './accountLifecycle.ts';
+import type { Store, StoredDocument, Write } from './accountLifecycle.ts';
+
 interface Env {
   GOOGLE_SERVICE_ACCOUNT_JSON_V2: { get(): Promise<string> };
   DART_MASTER_KEY: { get(): Promise<string> };
   ASSETS: { fetch(request: Request): Promise<Response> };
+  DART_PREVIEW_MODE?: string;
 }
 
 const PROJECT_ID = 'dart-01-8cea6';
 
-type FirestoreDocument = {
-  name?: string;
-  fields?: Record<string, Record<string, unknown>>;
-};
+type FirestoreDocument = StoredDocument;
+type GoogleAccess = { value: string; preview: boolean };
+
+function previewPath(path: string, preview: boolean): string {
+  if (!preview) return path;
+  const mapped = path.replace(/^\/meetings(?=\/|\?|$)/, '/previewPracticeMeetings')
+    .replace(/^\/sharedAccountStates(?=\/|\?|$)/, '/previewPracticeAccountStates');
+  if (mapped === path) throw new Error('PREVIEW_PATH_NOT_ALLOWED');
+  return mapped;
+}
+
+function mapDocumentName(name: string, preview: boolean): string {
+  if (!preview) return name;
+  const prefix = 'projects/' + PROJECT_ID + '/databases/(default)/documents';
+  if (!name.startsWith(prefix + '/')) throw new Error('PREVIEW_PATH_NOT_ALLOWED');
+  return prefix + previewPath(name.slice(prefix.length), true);
+}
+
+function normalizePreviewDocument(doc: StoredDocument, preview: boolean): StoredDocument {
+  if (!preview || !doc.name) return doc;
+  return { ...doc, name: doc.name
+    .replace('/documents/previewPracticeMeetings/', '/documents/meetings/')
+    .replace('/documents/previewPracticeAccountStates/', '/documents/sharedAccountStates/') };
+}
+
+function previewEmail(email: unknown): boolean {
+  return typeof email === 'string' && /\+dart-preview-[0-9]+@[^@]+$/i.test(email);
+}
+
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
   });
 }
 
@@ -36,7 +65,12 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-async function getGoogleAccessToken(env: Env): Promise<string> {
+const accessTokenCache = new WeakMap<Env, { token: string; expiration: number }>();
+async function getGoogleAccessToken(env: Env): Promise<GoogleAccess> {
+  if (env.DART_PREVIEW_MODE !== '0' && env.DART_PREVIEW_MODE !== '1') throw new Error('ENVIRONMENT_NOT_CONFIGURED');
+  const preview = env.DART_PREVIEW_MODE === '1';
+  const cached = accessTokenCache.get(env);
+  if (cached && cached.expiration > Date.now() + 60_000) return { value: cached.token, preview };
   const raw = await env.GOOGLE_SERVICE_ACCOUNT_JSON_V2.get();
   const serviceAccount = JSON.parse(raw) as {
     client_email: string;
@@ -49,7 +83,7 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   ));
   const claim = bytesToBase64Url(new TextEncoder().encode(JSON.stringify({
     iss: serviceAccount.client_email,
-    scope: 'https://www.googleapis.com/auth/datastore',
+    scope: 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit',
     aud: 'https://oauth2.googleapis.com/token',
     exp: now + 3600,
     iat: now,
@@ -88,20 +122,39 @@ async function getGoogleAccessToken(env: Env): Promise<string> {
   });
 
   if (!response.ok) throw new Error('GOOGLE_AUTH_FAILED');
-  return (await response.json() as { access_token: string }).access_token;
+  const received = await response.json() as { access_token: string; expires_in?: number };
+  if (!received.access_token) throw new Error('GOOGLE_AUTH_FAILED');
+  accessTokenCache.set(env, { token: received.access_token, expiration: Date.now() + (received.expires_in || 3600) * 1000 });
+  return { value: received.access_token, preview };
 }
 
 async function firestoreRequest(
-  token: string,
+  token: GoogleAccess,
   path: string,
   options: RequestInit = {}
 ): Promise<Response> {
+  if (token.preview) {
+    if (path === ':runQuery') {
+      const body = JSON.parse(String(options.body));
+      if (body.structuredQuery?.from?.length !== 1 || body.structuredQuery.from[0].collectionId !== 'meetings') throw new Error('PREVIEW_QUERY_NOT_ALLOWED');
+      body.structuredQuery.from[0].collectionId = 'previewPracticeMeetings';
+      options = { ...options, body: JSON.stringify(body) };
+    } else if (path === ':commit') {
+      const body = JSON.parse(String(options.body)) as { writes: Array<{ update?: { name: string }; delete?: string }> };
+      for (const write of body.writes) {
+        if (write.update) write.update.name = mapDocumentName(write.update.name, true);
+        else if (write.delete) write.delete = mapDocumentName(write.delete, true);
+        else throw new Error('PREVIEW_WRITE_NOT_ALLOWED');
+      }
+      options = { ...options, body: JSON.stringify(body) };
+    } else path = previewPath(path, true);
+  }
   return fetch(
     `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents${path}`,
     {
       ...options,
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${token.value}`,
         'Content-Type': 'application/json',
         ...options.headers,
       },
@@ -109,7 +162,9 @@ async function firestoreRequest(
   );
 }
 
-async function verifyFirebaseToken(token: string): Promise<{ uid: string } | null> {
+type VerifiedAccount = { uid: string; displayName: string; authTime: number; email: string };
+
+async function verifyFirebaseToken(token: string): Promise<VerifiedAccount | null> {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
@@ -124,6 +179,11 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       iss: string;
       exp: number;
       iat: number;
+      auth_time: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      firebase?: { sign_in_provider?: string };
     };
 
     const now = Date.now() / 1000;
@@ -132,10 +192,17 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       header.alg !== 'RS256' ||
       payload.aud !== PROJECT_ID ||
       payload.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
-      !payload.sub ||
+      typeof payload.sub !== 'string' ||
+      !payload.sub || payload.sub.length > 128 ||
       payload.sub !== payload.sub.trim() ||
-      payload.exp <= now ||
-      payload.iat > now + 60
+      !Number.isFinite(payload.exp) || payload.exp <= now ||
+      !Number.isFinite(payload.iat) || payload.iat > now + 60 ||
+      !Number.isFinite(payload.auth_time) || payload.auth_time > now + 60 ||
+      typeof payload.email !== 'string' || !payload.email ||
+      payload.email_verified !== true ||
+      payload.firebase?.sign_in_provider !== 'password' ||
+      typeof payload.name !== 'string' || !payload.name.trim() ||
+      payload.name.trim().length > 20
     ) return null;
 
     const keysResponse = await fetch(
@@ -164,16 +231,125 @@ async function verifyFirebaseToken(token: string): Promise<{ uid: string } | nul
       toArrayBuffer(new TextEncoder().encode(`${parts[0]}.${parts[1]}`))
     );
 
-    return valid ? { uid: payload.sub } : null;
+    return valid ? { uid: payload.sub, displayName: payload.name.trim(), authTime: payload.auth_time, email: payload.email } : null;
   } catch {
     return null;
   }
 }
 
-async function authenticatedUid(request: Request): Promise<string | null> {
+type RequestAccount = { account: VerifiedAccount; token: GoogleAccess; store: Store; path: string; state: StoredDocument | null };
+const requestAccounts = new WeakMap<Request, RequestAccount>();
+
+async function readDocument(token: GoogleAccess, path: string): Promise<StoredDocument | null> {
+  const response = await firestoreRequest(token, path);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error('DOCUMENT_READ_FAILED');
+  return normalizePreviewDocument(await response.json() as StoredDocument, token.preview);
+}
+
+async function collectionPage(token: GoogleAccess, path: string, pageSize: number, pageToken?: string) {
+  const params = new URLSearchParams({ pageSize: String(pageSize), orderBy: '__name__' });
+  if (pageToken) params.set('pageToken', pageToken);
+  const response = await firestoreRequest(token, `${path}?${params}`);
+  if (!response.ok) {
+    if (pageToken && response.status === 400) throw new Error('INVALID_PAGE_TOKEN');
+    throw new Error('COLLECTION_LIST_FAILED');
+  }
+  const result = await response.json() as { documents?: StoredDocument[]; nextPageToken?: string };
+  return { documents: (result.documents || []).map(doc => normalizePreviewDocument(doc, token.preview)), nextPageToken: result.nextPageToken };
+}
+
+async function commitWrites(token: GoogleAccess, writes: Write[]): Promise<boolean> {
+  const response = await firestoreRequest(token, ':commit', { method: 'POST', body: JSON.stringify({ writes }) });
+  if (response.ok) return true;
+  const result = await response.json().catch(() => ({})) as { error?: { status?: string } };
+  if ([409,412].includes(response.status) || ['ABORTED','FAILED_PRECONDITION','ALREADY_EXISTS','NOT_FOUND'].includes(result.error?.status || '')) return false;
+  throw new Error('DATABASE_WRITE_FAILED');
+}
+
+function makeStore(token: GoogleAccess): Store {
+  return {
+    get: path => readDocument(token, path),
+    page: (path, size, cursor) => collectionPage(token, path, size, cursor),
+    commit: writes => commitWrites(token, writes),
+    auth: (action, body) => fetch(`https://identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts:${action}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token.value}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  };
+}
+
+async function authorizeRequest(request: Request, env: Env): Promise<RequestAccount | null> {
   const authorization = request.headers.get('Authorization') || '';
   if (!authorization.startsWith('Bearer ')) return null;
-  return (await verifyFirebaseToken(authorization.slice(7)))?.uid || null;
+  const account = await verifyFirebaseToken(authorization.slice(7));
+  if (!account) return null;
+  if (env.DART_PREVIEW_MODE === '1' && !previewEmail(account.email)) throw new Error('PREVIEW_TEST_ACCOUNT_REQUIRED');
+  const token = await getGoogleAccessToken(env);
+  const store = makeStore(token);
+  // Checking the current Firebase account on every protected request also
+  // rejects JWTs issued before password changes, revocation or account deletion.
+  const result = await store.auth('lookup', { localId: [account.uid] });
+  if (!result.ok) throw new Error('AUTH_MANAGEMENT_UNAVAILABLE');
+  const { users } = await result.json() as { users?: Array<{ localId?: string; disabled?: boolean; email?: string; emailVerified?: boolean; displayName?: string; validSince?: string }> };
+  const user = users?.find(user => user.localId === account.uid);
+  const since = Number(user?.validSince || 0);
+  // Equality is rejected too, covering sessions authenticated in the same
+  // second as revocation. A fresh login the following second is accepted.
+  if (!user || user.disabled || user.emailVerified !== true || !Number.isFinite(since) || (since > 0 && account.authTime <= since)) return null;
+  if (token.preview && (!previewEmail(user.email) || user.email?.toLowerCase() !== account.email.toLowerCase())) throw new Error('PREVIEW_TEST_ACCOUNT_REQUIRED');
+  const name = String(user.displayName || '').trim();
+  if (!name || name.length > 20) return null;
+  account.displayName = name;
+  const path = await statePath(account.uid);
+  if (token.preview && await readDocument({ ...token, preview: false }, path)) throw new Error('PREVIEW_PRODUCTION_ACCOUNT');
+  const state = await store.get(path);
+  return { account, token, store, path, state };
+}
+async function authenticatedAccount(request: Request): Promise<VerifiedAccount | null> {
+  return requestAccounts.get(request)?.account || null;
+}
+async function authenticatedUid(request: Request): Promise<string | null> {
+  return (await authenticatedAccount(request))?.uid || null;
+}
+function context(request: Request): RequestAccount {
+  const value = requestAccounts.get(request);
+  if (!value) throw new Error('UNAUTHORIZED');
+  return value;
+}
+
+async function handleAccount(request: Request, path: string): Promise<Response> {
+  const ctx = context(request);
+  const { account, store, state } = ctx;
+  if (path === '/api/account/status' && request.method === 'GET') return json({ state: accountState(state), displayName: account.displayName });
+  if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+  if (path === '/api/account/logout-all') {
+    const response = await store.auth('update', { localId: account.uid, validSince: String(Math.floor(Date.now() / 1000)) });
+    if (!response.ok) return json({ error: 'AUTH_REVOKE_FAILED' }, 503);
+    return json({ loggedOutAll: true });
+  }
+  if (path === '/api/account/withdraw' || path === '/api/account/delete') {
+    if (Date.now() / 1000 - account.authTime > 300) return json({ error: 'RECENT_LOGIN_REQUIRED' }, 403);
+    if (path === '/api/account/withdraw') {
+      if (accountState(state) === 'deleting') return json({ error: 'ACCOUNT_DELETING' }, 409);
+      const saved = await withdrawPractice(store, ctx.path, state);
+      return saved ? json({ state: 'withdrawn' }) : json({ error: 'RETRY_OPERATION' }, 409);
+    }
+    // Auth is shared across preview and production: a preview must never delete
+    // a UID which has a production account state or linked records.
+    if (ctx.token.preview) {
+      const production = { ...ctx.token, preview: false };
+      const productionState = await readDocument(production, ctx.path);
+      if (productionState) return json({ error: 'PREVIEW_PRODUCTION_ACCOUNT' }, 403);
+    }
+    return json(await deleteAccountStep(store, ctx.path, state, account.uid));
+  }
+  return json({ error: 'NOT_FOUND' }, 404);
+}
+
+async function memberId(meetingId: string, uid: string): Promise<string> {
+  return linkedParticipantId(meetingId, uid);
 }
 
 async function hashValue(value: string): Promise<string> {
@@ -232,7 +408,7 @@ function documentId(document: { name?: string }): string {
 }
 
 async function getMeeting(
-  token: string,
+  token: GoogleAccess,
   meetingId: string
 ): Promise<Record<string, unknown> | null> {
   const response = await firestoreRequest(
@@ -243,19 +419,27 @@ async function getMeeting(
   if (response.status === 404) return null;
   if (!response.ok) throw new Error('MEETING_READ_FAILED');
 
-  return readFields(await response.json() as FirestoreDocument);
+  const document = await response.json() as FirestoreDocument;
+  return { ...readFields(document), _document: document };
 }
 
-async function listCollection(
-  token: string,
-  path: string
-): Promise<FirestoreDocument[]> {
-  const response = await firestoreRequest(token, path);
-  if (!response.ok) throw new Error('COLLECTION_LIST_FAILED');
+async function listCollection(token: GoogleAccess, path: string): Promise<FirestoreDocument[]> {
+  const docs: FirestoreDocument[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await collectionPage(token, path, 100, cursor);
+    docs.push(...page.documents);
+    cursor = page.nextPageToken;
+  } while (cursor);
+  return docs;
+}
 
-  return ((await response.json()) as {
-    documents?: FirestoreDocument[];
-  }).documents || [];
+function meetingVersion(meeting: Record<string, unknown>): StoredDocument {
+  return meeting._document as StoredDocument;
+}
+
+function touchMeeting(meetingId: string, meeting: Record<string, unknown>) {
+  return patch('/meetings/' + meetingId, { activityVersion: crypto.randomUUID() }, meetingVersion(meeting));
 }
 
 async function verifyParticipantCode(
@@ -293,7 +477,7 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
 
-  const token = await getGoogleAccessToken(env);
+  const token = context(request).token;
 
   if (request.method === 'GET') {
     // 作成者で絞り込まず、すべての練習会を一覧に表示する
@@ -345,26 +529,17 @@ async function handleMeetings(request: Request, env: Env): Promise<Response> {
     const participantCode = makeCode(6);
     const adminCode = makeCode(8);
 
-    const response = await firestoreRequest(
-      token,
-      `/meetings?documentId=${encodeURIComponent(id)}`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          fields: fields({
-            title,
-            ownerUid: uid,
-            createdAt: new Date().toISOString(),
-            participantCodeHash: await hashValue(participantCode),
-            adminCodeHash: await hashValue(adminCode),
-            participantCount: 0,
-            selectedAwardsJson: JSON.stringify(selectedAwards),
-                      }),
-        }),
-      }
-    );
-
-    if (!response.ok) return json({ error: 'MEETING_CREATE_FAILED' }, 500);
+    const ctx = context(request);
+    const saved = await commitWrites(token, [
+      ...practiceLinkWrites(ctx.path, ctx.state, id),
+      create('/meetings/' + id, {
+        title, ownerUid: uid, createdAt: new Date().toISOString(),
+        participantCodeHash: await hashValue(participantCode),
+        adminCodeHash: await hashValue(adminCode),
+        participantCount: 0, selectedAwardsJson: JSON.stringify(selectedAwards),
+      }),
+    ]);
+    if (!saved) return json({ error: 'RETRY_OPERATION' }, 409);
 
     return json({
       meeting: {
@@ -386,10 +561,10 @@ async function handleParticipants(
   env: Env,
   meetingId: string
 ): Promise<Response> {
-  const uid = await authenticatedUid(request);
-  if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
+  const account = await authenticatedAccount(request);
+  if (!account) return json({ error: 'UNAUTHORIZED' }, 401);
 
-  const token = await getGoogleAccessToken(env);
+  const token = context(request).token;
   const meeting = await getMeeting(token, meetingId);
   if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
 
@@ -399,59 +574,56 @@ async function handleParticipants(
   const path = `/meetings/${encodeURIComponent(meetingId)}/participants`;
 
   if (request.method === 'GET') {
-    const response = await firestoreRequest(token, path);
-    if (!response.ok) return json({ error: 'PARTICIPANT_LIST_FAILED' }, 500);
-
-    const result = await response.json() as {
-      documents?: FirestoreDocument[];
-    };
-
+    const documents = await listCollection(token, path);
     return json({
-      participants: (result.documents || []).map(doc => ({
-        id: documentId(doc),
-        name: readFields(doc).name,
-      })),
+      participants: documents.map(doc => {
+        const data = readFields(doc);
+        return { id: documentId(doc), name: data.name, isSelf: data.accountUid === account.uid, accountDeleted: data.accountDeleted === true };
+      }),
     });
   }
 
   if (request.method === 'POST') {
     if (meeting.tournamentStatus && meeting.tournamentStatus !== 'open') return json({ error: 'TOURNAMENT_CLOSED' }, 409);
-    const body = await request.json() as { name?: string };
-    const name = body.name?.trim();
-
-    if (!name || name.length > 20) {
-      return json({ error: 'INVALID_PARTICIPANT_NAME' }, 400);
+    const body = await request.json() as { name?: string; self?: boolean; guest?: boolean };
+    const self = body.self === true && body.guest !== true;
+    if (!self && (body.guest !== true || access !== 'admin')) {
+      return json({ error: 'SELF_REGISTRATION_REQUIRED' }, 403);
     }
+    // Never accept a client-provided name or UID for a linked participant.
+    const name = self ? account.displayName : typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 20) return json({ error: 'INVALID_PARTICIPANT_NAME' }, 400);
 
+    const id = self ? await memberId(meetingId, account.uid) : crypto.randomUUID();
     const existing = await listCollection(token, path);
-
-    if (existing.length >= 16) {
-      return json({ error: 'PARTICIPANT_LIMIT_REACHED' }, 400);
+    if (self) {
+      const registered = existing.find(doc => readFields(doc).accountUid === account.uid);
+      if (registered) return json({ participant: { id: documentId(registered), name: readFields(registered).name, isSelf: true } });
     }
-
-    if (existing.some(doc =>
-      String(readFields(doc).name).toLowerCase() === name.toLowerCase()
-    )) {
+    if (existing.filter(doc => readFields(doc).accountDeleted !== true).length >= 16) return json({ error: 'PARTICIPANT_LIMIT_REACHED' }, 400);
+    if (!self && existing.some(doc => String(readFields(doc).name).toLowerCase() === name.toLowerCase())) {
       return json({ error: 'DUPLICATE_PARTICIPANT' }, 409);
     }
 
-    const id = crypto.randomUUID();
-    const response = await firestoreRequest(
-      token,
-      `${path}?documentId=${encodeURIComponent(id)}`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          fields: fields({
-            name,
-            createdAt: new Date().toISOString(),
-          }),
-        }),
+    const data = { name, createdAt: new Date().toISOString(), ...(self ? { accountUid: account.uid } : {}) };
+    const ctx = context(request);
+    const writes = [
+      touchMeeting(meetingId, meeting),
+      create(path + '/' + id, data),
+      ...(self ? practiceLinkWrites(ctx.path, ctx.state, meetingId) : []),
+    ];
+    const saved = await commitWrites(token, writes);
+    if (!saved) {
+      if (self) {
+        const prior = await readDocument(token, path + '/' + id);
+        if (prior) {
+          const registered = readFields(prior);
+          if (registered.accountUid === account.uid) return json({ participant: { id, name: registered.name, isSelf: true } });
+        }
       }
-    );
-
-    if (!response.ok) return json({ error: 'PARTICIPANT_SAVE_FAILED' }, 500);
-    return json({ participant: { id, name } }, 201);
+      return json({ error: 'RETRY_OPERATION' }, 409);
+    }
+    return json({ participant: { id, name, isSelf: self } }, 201);
   }
 
   return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
@@ -469,7 +641,7 @@ async function handleAdminCheck(
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
 
-  const token = await getGoogleAccessToken(env);
+  const token = context(request).token;
   const meeting = await getMeeting(token, meetingId);
   if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
 
@@ -583,7 +755,7 @@ async function handleMatches(
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
 
-  const token = await getGoogleAccessToken(env);
+  const token = context(request).token;
   const meeting = await getMeeting(token, meetingId);
   if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
 
@@ -593,11 +765,9 @@ async function handleMatches(
   const path = `/meetings/${encodeURIComponent(meetingId)}/matches`;
 
   if (request.method === 'GET') {
-    const response = await firestoreRequest(token, path);
-    if (!response.ok) return json({ error: 'MATCH_LIST_FAILED' }, 500);
-    const result = await response.json() as { documents?: FirestoreDocument[] };
+    const documents = await listCollection(token, path);
     const matches: Array<Record<string, unknown> & { id: string }> =
-      (result.documents || []).map(doc => ({ id: documentId(doc), ...readFields(doc) }));
+      documents.map(doc => ({ id: documentId(doc), ...readFields(doc) }));
     matches.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
     return json({
       matches,
@@ -644,6 +814,7 @@ async function handleMatches(
     const participants: Array<Record<string, unknown> & { id: string }> = participantDocs.map(doc => ({ id: documentId(doc), ...readFields(doc) }));
     const selected = allIds.map(id => participants.find(player => player.id === id));
     if (selected.some(player => !player)) return json({ error: 'PLAYER_NOT_FOUND' }, 400);
+    if (selected.some(player => player?.accountDeleted === true)) return json({ error: 'PLAYER_ACCOUNT_DELETED' }, 409);
     const byId = new Map(participants.map(player => [player.id, player]));
     const teamANames = teamAIds.map(id => String(byId.get(id)?.name || ''));
     const teamBNames = teamBIds.map(id => String(byId.get(id)?.name || ''));
@@ -701,10 +872,8 @@ async function handleMatches(
         if (leg.bStat != null) data[`leg${number}BStat`] = leg.bStat;
       }
     });
-    const saved = await firestoreRequest(token, `${path}?documentId=${encodeURIComponent(id)}`, {
-      method: 'POST', body: JSON.stringify({ fields: fields(data) }),
-    });
-    if (!saved.ok) return json({ error: 'MATCH_SAVE_FAILED' }, 500);
+    const saved = await commitWrites(token, [touchMeeting(meetingId, meeting), create(path + '/' + id, data)]);
+    if (!saved) return json({ error: 'RETRY_OPERATION' }, 409);
     return json({ match: { id, ...data } }, 201);
   }
 
@@ -720,13 +889,25 @@ async function handleMatches(
     const actualPath = `${path}/${encodeURIComponent(matchId)}`;
     const actualResponse = await firestoreRequest(token, actualPath);
     if (!actualResponse.ok) return json({ error: 'MATCH_NOT_FOUND' }, 404);
-    const current = readFields(await actualResponse.json() as FirestoreDocument);
+    const currentDocument = await actualResponse.json() as FirestoreDocument;
+    const current = readFields(currentDocument);
     const teamA: string[] = current.matchType === 'doubles'
       ? JSON.parse(String(current.teamAIdsJson || '[]')) : [String(current.playerAId || '')];
     const teamB: string[] = current.matchType === 'doubles'
       ? JSON.parse(String(current.teamBIdsJson || '[]')) : [String(current.playerBId || '')];
     const allIds = [...teamA, ...teamB].filter(Boolean);
     if (Object.keys(records).some(id => !allIds.includes(id))) return json({ error: 'PLAYER_NOT_IN_MATCH' }, 400);
+    if (access !== 'admin') {
+      if (meeting.tournamentStatus === 'finalized') return json({ error: 'TOURNAMENT_CLOSED' }, 409);
+      const ownId = await memberId(meetingId, uid);
+      if (!allIds.includes(ownId) || Object.keys(records).length !== 1 || !Object.hasOwn(records, ownId)) {
+        return json({ error: 'OWN_RECORD_ONLY' }, 403);
+      }
+      const participant = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}/participants/${encodeURIComponent(ownId)}`);
+      if (!participant.ok || readFields(await participant.json() as FirestoreDocument).accountUid !== uid) {
+        return json({ error: 'OWN_RECORD_ONLY' }, 403);
+      }
+    }
     let selectedAwards: string[] = [];
     try { selectedAwards = JSON.parse(String(meeting.selectedAwardsJson || current.selectedAwardsJson || '[]')); } catch { selectedAwards = []; }
     const update: Record<string, unknown> = {};
@@ -766,11 +947,8 @@ async function handleMatches(
       }
     }
     update.updatedAt = new Date().toISOString();
-    const mask = Object.keys(update).map(key => `updateMask.fieldPaths=${encodeURIComponent(key)}`).join('&');
-    const saved = await firestoreRequest(token, `${actualPath}?${mask}`, {
-      method: 'PATCH', body: JSON.stringify({ fields: fields(update) }),
-    });
-    if (!saved.ok) return json({ error: 'INDIVIDUAL_RECORD_SAVE_FAILED' }, 500);
+    const saved = await commitWrites(token, [touchMeeting(meetingId, meeting), patch(actualPath, update, currentDocument)]);
+    if (!saved) return json({ error: 'RETRY_OPERATION' }, 409);
     return json({ match: { id: matchId, ...current, ...update } });
   }
 
@@ -787,7 +965,7 @@ async function handleTournament(
   if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
   const uid = await authenticatedUid(request);
   if (!uid) return json({ error: 'UNAUTHORIZED' }, 401);
-  const token = await getGoogleAccessToken(env);
+  const token = context(request).token;
   const meeting = await getMeeting(token, meetingId);
   if (!meeting) return json({ error: 'MEETING_NOT_FOUND' }, 404);
   const access = await verifyMeetingAccess(request, meeting);
@@ -840,11 +1018,8 @@ async function handleTournament(
       tournamentEndedAt: new Date().toISOString(),
       finalRankingJson: '[]',
     };
-    const mask = Object.keys(update).map(key => `updateMask.fieldPaths=${encodeURIComponent(key)}`).join('&');
-    const saved = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}?${mask}`, {
-      method: 'PATCH', body: JSON.stringify({ fields: fields(update) }),
-    });
-    if (!saved.ok) return json({ error: 'TOURNAMENT_END_SAVE_FAILED' }, 500);
+    const saved = await commitWrites(token, [patch('/meetings/' + meetingId, update, meetingVersion(meeting))]);
+    if (!saved) return json({ error: 'RETRY_OPERATION' }, 409);
     return json(update);
   }
 
@@ -885,11 +1060,8 @@ async function handleTournament(
     finalRankingJson: JSON.stringify(ranking),
     rankingFinalizedAt: new Date().toISOString(),
   };
-  const mask = Object.keys(update).map(key => `updateMask.fieldPaths=${encodeURIComponent(key)}`).join('&');
-  const saved = await firestoreRequest(token, `/meetings/${encodeURIComponent(meetingId)}?${mask}`, {
-    method: 'PATCH', body: JSON.stringify({ fields: fields(update) }),
-  });
-  if (!saved.ok) return json({ error: 'TOURNAMENT_FINALIZE_SAVE_FAILED' }, 500);
+  const saved = await commitWrites(token, [patch('/meetings/' + meetingId, update, meetingVersion(meeting))]);
+  if (!saved) return json({ error: 'RETRY_OPERATION' }, 409);
   return json(update);
 }
 
@@ -915,7 +1087,7 @@ async function handleMaster(
     return json({ error: 'INVALID_MASTER_KEY' }, 403);
   }
 
-  const token = await getGoogleAccessToken(env);
+  const token = context(request).token;
 
   if (path === '/api/master/meetings' && request.method === 'GET') {
     const response = await firestoreRequest(token, ':runQuery', {
@@ -1022,6 +1194,12 @@ export default {
     const path = url.pathname;
 
     try {
+      // Document identifiers in API routes are generated UUIDs, legacy
+      // Firestore IDs, or the deterministic member IDs. Reject path escapes.
+      const routeIds = path.match(/^\/api\/(?:master\/)?meetings\/([^/]+)(?:\/matches\/([^/]+))?/);
+      if (routeIds && routeIds.slice(1).filter(Boolean).some(id => !/^[A-Za-z0-9_-]{1,128}$/.test(id))) {
+        return json({ error: 'INVALID_ID' }, 400);
+      }
       if (path === '/api/health') {
         const token = await getGoogleAccessToken(env);
         const response = await firestoreRequest(token, ':runQuery', {
@@ -1034,12 +1212,33 @@ export default {
           }),
         });
 
+        if (token.preview) {
+          // Diagnostic data is deliberately limited to status codes. Never
+          // return upstream messages, service-account credentials or records.
+          const serviceAccount = JSON.parse(await env.GOOGLE_SERVICE_ACCOUNT_JSON_V2.get()) as { client_email?: string };
+          const serviceAccountMatches = serviceAccount.client_email === 'dart-worker@dart-01-8cea6.iam.gserviceaccount.com';
+          const firestoreError = response.ok ? {} : await response.json().catch(() => ({})) as { error?: { status?: string } };
+          const firestoreCode = (firestoreError as { error?: { status?: string } }).error?.status;
+          const authResponse = await makeStore(token).auth('lookup', { localId: ['dart-preview-healthcheck-no-user'] });
+          return json({
+            ok: response.ok && authResponse.ok,
+            environment: 'preview',
+            serviceAccountMatches,
+            authentication: 'connected',
+            firestore: response.ok ? 'connected' : 'failed',
+            firestoreHttp: response.status,
+            ...(typeof firestoreCode === 'string' && /^[A-Z_]+$/.test(firestoreCode) ? { firestoreCode } : {}),
+            authManagement: authResponse.ok ? 'connected' : 'failed',
+            authManagementHttp: authResponse.status,
+          }, response.ok && authResponse.ok ? 200 : 503);
+        }
         if (!response.ok) throw new Error('FIRESTORE_FAILED');
 
         return json({
           ok: true,
           authentication: 'connected',
           firestore: 'connected',
+          environment: token.preview ? 'preview' : 'production',
         });
       }
 
@@ -1049,6 +1248,15 @@ export default {
           secretsStoreBinding: !!env.GOOGLE_SERVICE_ACCOUNT_JSON_V2,
           masterKeyBinding: !!env.DART_MASTER_KEY,
         });
+      }
+
+      if (path.startsWith('/api/')) {
+        const ctx = await authorizeRequest(request, env);
+        if (!ctx) return json({ error: 'SESSION_INVALID' }, 401);
+        requestAccounts.set(request, ctx);
+        if (path.startsWith('/api/account/')) return await handleAccount(request, path);
+        const state = accountState(ctx.state);
+        if (state !== 'active') return json({ error: state === 'deleting' ? 'ACCOUNT_DELETING' : 'PRACTICE_WITHDRAWN' }, 403);
       }
 
       if (path === '/api/session') {
@@ -1138,9 +1346,8 @@ export default {
 
       return env.ASSETS.fetch(request);
     } catch (error) {
-      return json({
-        error: error instanceof Error ? error.message : 'INTERNAL_ERROR',
-      }, 500);
+      const code = error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'INTERNAL_ERROR';
+      return json({ error: code }, ['PREVIEW_TEST_ACCOUNT_REQUIRED', 'PREVIEW_PRODUCTION_ACCOUNT'].includes(code) ? 403 : 500);
     }
   },
 };
