@@ -344,7 +344,7 @@ test('preview uses isolated meetings and account state; deletion anonymizes only
   assert.equal(joined.status,201);
   const pid=joined.body.participant.id;
   const match=pp+'/matches/preview-match';
-  docs.set(match, doc(match, encodeFields({playerAId:pid,playerAName:'Player A',playerBId:'guest',playerBName:'Guest',aLegWins:2,bLegWins:0})));
+  docs.set(match, doc(match, encodeFields({playerAId:pid,playerAName:'Player A',playerBId:'guest',playerBName:'Guest',aLegWins:2,bLegWins:0,completed:true,leg1PlayerStatsJson:JSON.stringify({[pid]:80}),leg2PlayerStatsJson:JSON.stringify({[pid]:3})})));
   const sp=(await statePath(claims.sub)).replace('/sharedAccountStates/','/previewPracticeAccountStates/');
   assert.ok(docs.has(sp));
   let done=false;
@@ -358,6 +358,36 @@ test('preview uses isolated meetings and account state; deletion anonymizes only
   assert.equal(docs.get(match).fields.playerAName.stringValue,DELETED_NAME);
   assert.equal(docs.get(match).fields.aLegWins.integerValue,'2');
   assert.ok(deletedUsers.has(claims.sub));
+  // Re-registration with exactly the same email but a new Auth UID must see
+  // the anonymized record without becoming its owner; a new join is separate.
+  const freshClaims = { ...claims, sub:'preview-owner-new-registration' };
+  const participantRoute = '/api/meetings/'+mid+'/participants';
+  const matchRoute = '/api/meetings/'+mid+'/matches';
+  const readAsNew = { environment, claims:freshClaims, code:created.body.participantCode };
+  const oldList = await call(participantRoute,readAsNew);
+  assert.equal(oldList.status,200);
+  assert.deepEqual(oldList.body.participants.find(p=>p.id===pid),
+    {id:pid,name:DELETED_NAME,isSelf:false,accountDeleted:true});
+  const history = await call(matchRoute,readAsNew);
+  assert.equal(history.status,200);
+  const previousMatch = history.body.matches.find(m=>m.id==='preview-match');
+  assert.equal(previousMatch.playerAName,DELETED_NAME);
+  assert.equal(Number(previousMatch.aLegWins),2);
+  assert.equal(Number(previousMatch.bLegWins),0);
+  assert.equal(previousMatch.completed,true);
+  assert.deepEqual(JSON.parse(previousMatch.leg1PlayerStatsJson),{[pid]:80});
+  assert.deepEqual(JSON.parse(previousMatch.leg2PlayerStatsJson),{[pid]:3});
+  const newJoin = await call(participantRoute,{...readAsNew,method:'POST',body:{self:true}});
+  assert.equal(newJoin.status,201);
+  assert.equal(newJoin.body.participant.isSelf,true);
+  assert.notEqual(newJoin.body.participant.id,pid);
+  const newList = await call(participantRoute,readAsNew);
+  assert.equal(newList.body.participants.find(p=>p.id===pid).isSelf,false);
+  assert.equal(newList.body.participants.find(p=>p.id===newJoin.body.participant.id).isSelf,true);
+  const forbiddenEdit = await call(matchRoute+'/preview-match/individual-record',
+    {...readAsNew,method:'PATCH',body:{playerRecords:{[pid]:{stats:{'1':99}}}}});
+  assert.equal(forbiddenEdit.status,403);
+  assert.deepEqual((await call(matchRoute,readAsNew)).body.matches.find(m=>m.id==='preview-match'),previousMatch);
   assert.deepEqual(new Map([...docs].filter(([path])=>/^\/(meetings|sharedAccountStates)\//.test(path))),productionBefore);
 });
 

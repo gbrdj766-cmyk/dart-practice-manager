@@ -18,6 +18,14 @@ const buttonStyle = { width: '100%', padding: 12, border: 0, borderRadius: 8, fo
 const panelStyle = { border: '1px solid #ddd', borderRadius: 12, padding: 16, marginBottom: 16 };
 const linkStyle = { ...buttonStyle, background: '#555' };
 
+function VerificationMailNotice() {
+  return <aside style={{ padding: '12px', margin: '12px 0', background: '#fff8e6', border: '1px solid #e5c77c', borderRadius: 8, fontSize: 14, lineHeight: 1.5, color: '#644a0c' }}>
+    <strong>認証メールが届かない場合</strong>
+    <p style={{ margin: '4px 0 0' }}>迷惑メールフォルダに振り分けられている可能性があります。受信トレイと併せてご確認ください。</p>
+  </aside>;
+}
+
+
 function errorMessage(error: unknown) {
   const code = typeof error === 'object' && error && 'code' in error ? String(error.code) : '';
   const messages: Record<string, string> = {
@@ -193,6 +201,7 @@ export default function AccountGate() {
         <h2 style={{ fontSize: 20, marginTop: 0 }}>{!account ? mode === 'login' ? 'ログイン' : mode === 'register' ? '共通アカウント登録' : 'パスワード再設定' : !account.emailVerified ? 'メールアドレス確認' : '表示名を設定'}</h2>
         {!account ? <>
           <p style={{ fontSize: 14, color: '#555' }}>練習会・大会アプリで共通のアカウントを使用します。</p>
+          {mode === 'register' && <VerificationMailNotice />}
           <form onSubmit={e => { e.preventDefault(); void submit(); }}>
             <label>メールアドレス<input type="email" required autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} style={inputStyle} /></label>
             {mode !== 'reset' && <label>パスワード<input type="password" required minLength={mode === 'register' ? 6 : undefined} autoComplete={mode === 'register' ? 'new-password' : 'current-password'} value={password} onChange={e => setPassword(e.target.value)} style={inputStyle} /></label>}
@@ -204,6 +213,7 @@ export default function AccountGate() {
           </> : <button style={linkStyle} disabled={busy} onClick={() => changeMode('login')}>ログインに戻る</button>}
         </> : !account.emailVerified ? <>
           <p>{account.email} に送信された確認メールを開き、認証を完了してください。</p>
+          <VerificationMailNotice />
           <button style={buttonStyle} disabled={busy} onClick={() => void run(async () => {
             await refresh();
             if (!auth.currentUser?.emailVerified) setNotice('まだメール認証が完了していません。確認メールをご確認ください。');
