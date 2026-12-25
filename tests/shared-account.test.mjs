@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { before, after, test } from 'node:test';
 import worker from '../src/worker.ts';
+import { tournamentMemberId, serializedCompetition } from '../src/tournamentStore.ts';
+import * as E from '../src/competition.ts';
 import { statePath, DELETED_NAME } from '../src/accountLifecycle.ts';
 
 const projectId = 'dart-01-8cea6';
@@ -303,12 +305,34 @@ test('creation of a meeting and its account link are atomic; owner deletion pres
   assert.ok(deletedUsers.has(uid));
 });
 
-test('deletion fails safely if tournament cleanup has not been implemented', async () => {
-  const uid = 'tournament-linked';
-  const path = await statePath(uid);
-  docs.set(path+'/tournamentLinks/t1',doc(path+'/tournamentLinks/t1',encodeFields({tournamentId:'t1'})));
-  assert.equal((await call('/api/account/delete',{method:'POST',claims:{sub:uid}})).body.error,'TOURNAMENT_CLEANUP_REQUIRED');
+test('deletion through practice cleans active tournament and preserves prior results before Auth deletion', async () => {
+  const uid='tournament-linked', path=await statePath(uid), event='tournament-1';
+  const player=await tournamentMemberId(event,uid), opponent='opponent', other='other', fourth='fourth';
+  const c=E.makeCompetition(event,'Cross-app test',{id:player,name:'Player A'},{format:'robin-tournament',elimination:'single',boards:['1','2'],robinWins:2,tournamentWins:2,autoDisqualifyMinutes:5,advancePerRobin:2,preNotice:false});
+  for(const id of [player,opponent,other,fourth])E.join(c,{id,name:id===player?'Player A':'Same name'});
+  E.closeRegistration(c);E.prepareRobins(c,[4],3,()=>0.999);E.startRobin(c);E.allocate(c);
+  const m=c.matches.find(m=>m.state==='called'&&E.sides(m,c.matches).some(s=>s.id===player));
+  E.submitResult(c,m.id,player,{a:2,b:1,statsA:55,statsB:40},true);
+  const result=structuredClone(m.result);
+  const tp='/tournaments/'+event;
+  docs.set(tp,doc(tp,encodeFields(serializedCompetition(c))));
+  docs.set(path+'/tournamentLinks/'+event,doc(path+'/tournamentLinks/'+event,encodeFields({tournamentId:event})));
+  const first=await call('/api/account/delete',{method:'POST',claims:{sub:uid}});
+  assert.equal(first.body.stage,'locked');
   assert.ok(authUsers.has(uid));
+  const second=await call('/api/account/delete',{method:'POST',claims:{sub:uid}});
+  assert.equal(second.body.stage,'records');
+  assert.ok(authUsers.has(uid));
+  const saved=JSON.parse(docs.get(tp).fields.stateJson.stringValue);
+  assert.equal(saved.players.find(p=>p.id===player).name,DELETED_NAME);
+  assert.equal(saved.players.find(p=>p.id===opponent).name,'Same name');
+  assert.ok(saved.players.find(p=>p.id===player).withdrawn);
+  assert.ok(!saved.admins.includes(player));assert.equal(saved.ownerId,'');
+  assert.deepEqual(saved.matches.find(x=>x.id===m.id).result,result);
+  assert.ok(saved.matches.filter(x=>x.id!==m.id&&E.sides(x,saved.matches).some(s=>s.id===player)).every(x=>x.result?.forfeit===true));
+  assert.ok(!docs.has(path+'/tournamentLinks/'+event));
+  const last=await call('/api/account/delete',{method:'POST',claims:{sub:uid}});
+  assert.equal(last.body.done,true);assert.ok(deletedUsers.has(uid));
 });
 
 test('preview requires an explicit configured mode and test email', async () => {
@@ -332,7 +356,7 @@ test('preview requires an explicit configured mode and test email', async () => 
 test('preview uses isolated meetings and account state; deletion anonymizes only preview', async () => {
   const environment = { ...env, DART_PREVIEW_MODE: '1' };
   const claims = { sub:'preview-owner', email:'tester+dart-preview-1@example.invalid' };
-  const productionBefore = new Map([...docs].filter(([path]) => /^\/(meetings|sharedAccountStates)\//.test(path)).map(([p,d])=>[p,structuredClone(d)]));
+  const productionBefore = new Map([...docs].filter(([path]) => /^\/(meetings|sharedAccountStates|tournaments)\//.test(path)).map(([p,d])=>[p,structuredClone(d)]));
   assert.deepEqual((await call('/api/meetings',{environment,claims})).body.meetings,[]);
   assert.equal((await call('/api'+base+'/participants',{environment,claims})).body.error,'MEETING_NOT_FOUND');
   const created = await call('/api/meetings',{environment,claims,method:'POST',body:{title:'Preview test'}});
@@ -347,6 +371,13 @@ test('preview uses isolated meetings and account state; deletion anonymizes only
   docs.set(match, doc(match, encodeFields({playerAId:pid,playerAName:'Player A',playerBId:'guest',playerBName:'Guest',aLegWins:2,bLegWins:0,completed:true,leg1PlayerStatsJson:JSON.stringify({[pid]:80}),leg2PlayerStatsJson:JSON.stringify({[pid]:3})})));
   const sp=(await statePath(claims.sub)).replace('/sharedAccountStates/','/previewPracticeAccountStates/');
   assert.ok(docs.has(sp));
+  const event='preview-linked-event', player=await tournamentMemberId(event,claims.sub);
+  const c=E.makeCompetition(event,'Preview event',{id:player,name:'Player A'},{format:'tournament-only',elimination:'single',boards:['1'],robinWins:2,tournamentWins:2,autoDisqualifyMinutes:5,advancePerRobin:1,preNotice:false});
+  E.join(c,{id:player,name:'Player A'});E.join(c,{id:'other',name:'Guest'});
+  E.closeRegistration(c);E.prepareTournament(c,()=>0.999);E.startTournament(c,c.tournamentEntrants);E.allocate(c);
+  const tp='/previewTournaments/'+event, link=sp+'/tournamentLinks/'+event;
+  docs.set(tp,doc(tp,encodeFields(serializedCompetition(c))));
+  docs.set(link,doc(link,encodeFields({tournamentId:event})));
   let done=false;
   for(let i=0;i<12;i++){
     const step=await call('/api/account/delete',{environment,claims,method:'POST'});
@@ -358,6 +389,11 @@ test('preview uses isolated meetings and account state; deletion anonymizes only
   assert.equal(docs.get(match).fields.playerAName.stringValue,DELETED_NAME);
   assert.equal(docs.get(match).fields.aLegWins.integerValue,'2');
   assert.ok(deletedUsers.has(claims.sub));
+  const redacted=JSON.parse(docs.get(tp).fields.stateJson.stringValue);
+  assert.equal(redacted.players.find(p=>p.id===player).name,DELETED_NAME);
+  assert.equal(redacted.champion,'other');
+  assert.equal(redacted.matches[0].result.forfeit,true);
+  assert.ok(!docs.has(link));
   // Re-registration with exactly the same email but a new Auth UID must see
   // the anonymized record without becoming its owner; a new join is separate.
   const freshClaims = { ...claims, sub:'preview-owner-new-registration' };
@@ -388,7 +424,7 @@ test('preview uses isolated meetings and account state; deletion anonymizes only
     {...readAsNew,method:'PATCH',body:{playerRecords:{[pid]:{stats:{'1':99}}}}});
   assert.equal(forbiddenEdit.status,403);
   assert.deepEqual((await call(matchRoute,readAsNew)).body.matches.find(m=>m.id==='preview-match'),previousMatch);
-  assert.deepEqual(new Map([...docs].filter(([path])=>/^\/(meetings|sharedAccountStates)\//.test(path))),productionBefore);
+  assert.deepEqual(new Map([...docs].filter(([path])=>/^\/(meetings|sharedAccountStates|tournaments)\//.test(path))),productionBefore);
 });
 
 test('preview refuses an account linked to production even with a test email', async () => {

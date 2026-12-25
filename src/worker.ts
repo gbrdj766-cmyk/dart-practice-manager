@@ -16,6 +16,7 @@ type GoogleAccess = { value: string; preview: boolean };
 function previewPath(path: string, preview: boolean): string {
   if (!preview) return path;
   const mapped = path.replace(/^\/meetings(?=\/|\?|$)/, '/previewPracticeMeetings')
+    .replace(/^\/tournaments(?=\/|\?|$)/, '/previewTournaments')
     .replace(/^\/sharedAccountStates(?=\/|\?|$)/, '/previewPracticeAccountStates');
   if (mapped === path) throw new Error('PREVIEW_PATH_NOT_ALLOWED');
   return mapped;
@@ -32,6 +33,7 @@ function normalizePreviewDocument(doc: StoredDocument, preview: boolean): Stored
   if (!preview || !doc.name) return doc;
   return { ...doc, name: doc.name
     .replace('/documents/previewPracticeMeetings/', '/documents/meetings/')
+    .replace('/documents/previewTournaments/', '/documents/tournaments/')
     .replace('/documents/previewPracticeAccountStates/', '/documents/sharedAccountStates/') };
 }
 

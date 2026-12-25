@@ -1,5 +1,5 @@
-// Shared Firebase account lifecycle. The tournament app must use the same
-// state document and participate in deletion before it is released.
+// Shared Firebase account lifecycle with tournament cleanup integration.
+import { cleanupTournamentLink } from './tournamentStore.ts';
 
 export const DELETED_NAME = '削除されたユーザー';
 export type StoredDocument = {
@@ -133,14 +133,16 @@ export type DeleteStep = { done: boolean; retry?: boolean; stage: 'locked' | 're
 // perform it with a version precondition, so interrupted sessions can resume.
 export async function deleteAccountStep(store: Store, path: string, state: StoredDocument | null, uid: string): Promise<DeleteStep> {
   if (accountState(state) !== 'deleting') {
-    // The future tournament app must provide a cleanup handler before any
-    // registered tournament data can be processed here.
-    const tournament = await store.page(path + '/tournamentLinks', 1);
-    if (tournament.documents.length || tournament.nextPageToken) throw new Error('TOURNAMENT_CLEANUP_REQUIRED');
     const locked = await store.commit([patch(path, { deleting: true }, state)]);
     return { done: false, retry: !locked, stage: 'locked' };
   }
 
+  const tournamentLinks = await store.page(path + '/tournamentLinks', 1);
+  if (tournamentLinks.documents.length) {
+    const saved = await cleanupTournamentLink(store,path,uid,tournamentLinks.documents[0]);
+    return {done:false,retry:!saved,stage:'records'};
+  }
+  if (tournamentLinks.nextPageToken) throw new Error('ACCOUNT_LINK_LIST_INCOMPLETE');
   const links = await store.page(path + '/practiceLinks', 1);
   if (!links.documents.length) {
     if (links.nextPageToken) throw new Error('ACCOUNT_LINK_LIST_INCOMPLETE');

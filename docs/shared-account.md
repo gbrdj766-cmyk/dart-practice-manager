@@ -21,10 +21,10 @@
 - 匿名化はページ単位で実行し、途中中断時は再ログイン・再認証して再開する。完了後に Auth ユーザーを削除する。新規登録は新 UID。最後の補助状態削除に失敗した場合でも生の UID や名前を含まないロック用レコードが残るだけとする。
 - 競合する書き込みは Firestore の precondition を用いて拒否する。
 
-## 大会アプリとの連携契約（大会側は今後実装）
+## 大会アプリとの連携契約
 - Firebase Auth のプロジェクトと UID を共有し、アプリ自身のデータは独立させる。
 - 共通状態は sharedAccountStates/{UIDのSHA-256ハッシュ}。練習会の参照はその practiceLinks サブコレクションに保持し、参加登録・作成と同じコミットで登録する。
-- 大会側は tournamentLinks を同様に保持し、共通削除時に大会記録の匿名化と進行中の失格処理を行う。大会側の処理が未実装の間は大会の参照を検出した共通削除を安全側で拒否する。
+- 大会側は tournamentLinks を同様に保持し、共通削除時に大会記録の匿名化と進行中の失格処理を行う。両アプリの共通削除は同じ匿名化処理を用い、未処理の大会参照が残る間は Auth を削除しない。大会の進行中は対象選手を失格扱いにし、確定済み成績は変更しない。
 - 現在の本番データに共通アカウントの自動紐付けは行わない。第1段階だけを単独で配信すると参照インデックスのない連携記録が作成され得るため、配信しない。すでに開発環境で第1段階を動かした場合は、テストデータを確認してから新しい版へ移行する。
 
 ## 本番反映前の確認（未実施）
@@ -39,7 +39,7 @@
 ## Cloudflare プレビュー
 - Cloudflare の Production branch は main、Builds for Preview branches はオン、Preview command は npx wrangler preview であることを管理画面の画像で確認済み。
 - wrangler.jsonc の previews で明示的なモードと Secrets Store の既存参照を設定する。通常のデプロイは DART_PREVIEW_MODE=0、プレビューは 1。未設定時は API による保存を行わない。
-- プレビューの Firestore データは previewPracticeMeetings、previewPracticeAccountStates に分離し、本番の meetings / sharedAccountStates を変更しない。本番の個人紐付け状態の有無だけを確認して本番利用中のアカウントを拒否する。
+- プレビューの Firestore データは previewPracticeMeetings、previewPracticeAccountStates、previewTournaments に分離し、本番の meetings / sharedAccountStates / tournaments を変更しない。本番の個人紐付け状態の有無だけを確認して本番利用中のアカウントを拒否する。
 - Firebase Auth 自体は同じプロジェクトのため、プレビューでは @ の直前に +dart-preview-1、+dart-preview-2 のような文字列がある専用メールアドレス（別 UID）だけを認証する。日常利用用のアカウントでは削除テストしない。メールアドレス変更テストもプレビュー専用の別アドレスを使う。
 - GitHub への保存後、Cloudflare のビルド成功と専用プレビュー URL の /api/health にて environment が preview と表示されることを確認する。その後に実環境認証・試合入力・匿名化を確認する。本番の main にマージするのはこれらの確認後。
 
