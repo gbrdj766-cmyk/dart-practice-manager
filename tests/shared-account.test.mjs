@@ -314,7 +314,18 @@ test('deletion fails safely if tournament cleanup has not been implemented', asy
 test('preview requires an explicit configured mode and test email', async () => {
   const environment = { ...env, DART_PREVIEW_MODE: '1' };
   assert.equal((await call('/api/health', { environment: {...env, DART_PREVIEW_MODE: undefined} })).body.error, 'ENVIRONMENT_NOT_CONFIGURED');
-  assert.equal((await call('/api/health', { environment })).body.environment, 'preview');
+  const health = await call('/api/health', { environment });
+  assert.equal(health.body.environment, 'preview');
+  assert.equal(health.body.firestoreHttp, 200);
+  assert.equal(health.body.authManagementHttp, 200);
+  failAuthLookup = true;
+  try {
+    const denied = await call('/api/health', { environment });
+    assert.equal(denied.status, 503);
+    assert.equal(denied.body.authManagementHttp, 403);
+    assert.equal(denied.body.firestoreHttp, 200);
+    assert.equal(JSON.stringify(denied.body).includes('private_key'), false);
+  } finally { failAuthLookup = false; }
   assert.equal((await call('/api/account/status', { environment, claims:{sub: 'not-a-test-account'} })).body.error, 'PREVIEW_TEST_ACCOUNT_REQUIRED');
 });
 

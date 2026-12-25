@@ -1212,6 +1212,26 @@ export default {
           }),
         });
 
+        if (token.preview) {
+          // Diagnostic data is deliberately limited to status codes. Never
+          // return upstream messages, service-account credentials or records.
+          const serviceAccount = JSON.parse(await env.GOOGLE_SERVICE_ACCOUNT_JSON_V2.get()) as { client_email?: string };
+          const serviceAccountMatches = serviceAccount.client_email === 'dart-worker@dart-01-8cea6.iam.gserviceaccount.com';
+          const firestoreError = response.ok ? {} : await response.json().catch(() => ({})) as { error?: { status?: string } };
+          const firestoreCode = (firestoreError as { error?: { status?: string } }).error?.status;
+          const authResponse = await makeStore(token).auth('lookup', { localId: ['dart-preview-healthcheck-no-user'] });
+          return json({
+            ok: response.ok && authResponse.ok,
+            environment: 'preview',
+            serviceAccountMatches,
+            authentication: 'connected',
+            firestore: response.ok ? 'connected' : 'failed',
+            firestoreHttp: response.status,
+            ...(typeof firestoreCode === 'string' && /^[A-Z_]+$/.test(firestoreCode) ? { firestoreCode } : {}),
+            authManagement: authResponse.ok ? 'connected' : 'failed',
+            authManagementHttp: authResponse.status,
+          }, response.ok && authResponse.ok ? 200 : 503);
+        }
         if (!response.ok) throw new Error('FIRESTORE_FAILED');
 
         return json({
