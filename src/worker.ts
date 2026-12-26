@@ -288,6 +288,7 @@ async function authorizeRequest(request: Request, env: Env): Promise<RequestAcco
   const account = await verifyFirebaseToken(authorization.slice(7));
   if (!account) return null;
   if (env.DART_PREVIEW_MODE === '1' && !previewEmail(account.email)) throw new Error('PREVIEW_TEST_ACCOUNT_REQUIRED');
+  if (env.DART_PREVIEW_MODE === '0' && previewEmail(account.email)) throw new Error('PREVIEW_TEST_ONLY');
   const token = await getGoogleAccessToken(env);
   const store = makeStore(token);
   // Checking the current Firebase account on every protected request also
@@ -301,6 +302,7 @@ async function authorizeRequest(request: Request, env: Env): Promise<RequestAcco
   // second as revocation. A fresh login the following second is accepted.
   if (!user || user.disabled || user.emailVerified !== true || !Number.isFinite(since) || (since > 0 && account.authTime <= since)) return null;
   if (token.preview && (!previewEmail(user.email) || user.email?.toLowerCase() !== account.email.toLowerCase())) throw new Error('PREVIEW_TEST_ACCOUNT_REQUIRED');
+  if (!token.preview && previewEmail(user.email)) throw new Error('PREVIEW_TEST_ONLY');
   const name = String(user.displayName || '').trim();
   if (!name || name.length > 20) return null;
   account.displayName = name;
@@ -1349,7 +1351,7 @@ export default {
       return env.ASSETS.fetch(request);
     } catch (error) {
       const code = error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'INTERNAL_ERROR';
-      return json({ error: code }, ['PREVIEW_TEST_ACCOUNT_REQUIRED', 'PREVIEW_PRODUCTION_ACCOUNT'].includes(code) ? 403 : 500);
+      return json({ error: code }, ['PREVIEW_TEST_ACCOUNT_REQUIRED', 'PREVIEW_PRODUCTION_ACCOUNT', 'PREVIEW_TEST_ONLY'].includes(code) ? 403 : 500);
     }
   },
 };

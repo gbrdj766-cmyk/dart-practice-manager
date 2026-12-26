@@ -447,3 +447,10 @@ test('preview refuses an account linked to production even with a test email', a
   assert.ok(authUsers.has(claims.sub));
   assert.deepEqual(docs.get(path),saved);
 });
+
+test('reserved preview account cannot access production records or make a production link',async()=>{
+ const claims={sub:'reserved-test-account',email:'tester+dart-preview-99@example.invalid'};
+ assert.equal((await call('/api/account/status',{claims})).body.error,'PREVIEW_TEST_ONLY');
+ assert.equal((await call('/api/meetings',{claims,method:'POST',body:{title:'Not allowed'}})).status,403);
+ assert.equal(docs.has(await statePath(claims.sub)),false);
+});

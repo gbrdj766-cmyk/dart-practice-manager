@@ -24,10 +24,12 @@ export type Settings = {
   robinWins:number; tournamentWins:number; autoDisqualifyMinutes:number;
   advancePerRobin:number; preNotice:boolean;
 };
+export type CorrectionSnapshot={matchId:string; phase:Phase; playerA:string|null; playerB:string|null; state:Match['state']; score?:Score};
+export type CorrectionRecord={at:number;adminId:string;before:CorrectionSnapshot;after:Score;affected:CorrectionSnapshot[];redraw:boolean;previousEntrants?:string[]};
 export type Competition = {
   id:string; title:string; ownerId:string; admins:string[]; status:'registration'|'draw'|'robin'|'tournament'|'finished';
   settings:Settings; players:Player[]; robins:Robin[]; matches:Match[];
-  createdAt:number; startedAt?:number; champion?:string|null; tieOrder?:Record<string,number>; tournamentEntrants?:string[];
+  createdAt:number; startedAt?:number; champion?:string|null; tieOrder?:Record<string,number>; tournamentEntrants?:string[]; correctionRevision?:number; corrections?:CorrectionRecord[];
 };
 const src=(id:string|null):Source=>({type:'player',id});
 const ref=(type:'winner'|'loser',id:string):Source=>({type,id});
@@ -225,22 +227,24 @@ function mark(m:Match,state:Match['state'],winner:string|null,loser:string|null,
   m.state=state;m.winner=winner;m.loser=loser;if(score)m.result=score;delete m.board;delete m.calledAt;delete m.rescue;delete m.confirmations;
 }
 function requiredWins(c:Competition,m:Match){return m.phase==='robin'?c.settings.robinWins:c.settings.tournamentWins;}
+function settleMatch(c:Competition,m:Match){
+  if(done(m))return false;
+  const [a,b]=sides(m,c.matches);if(!a.ready||!b.ready)return false;
+  if(a.id===null||b.id===null){mark(m,a.id||b.id?'bye':'cancelled',a.id||b.id,null);return true;}
+  const ia=inactive(c,a.id),ib=inactive(c,b.id);
+  if(ia||ib){
+    const w=requiredWins(c,m);
+    if(ia&&ib)mark(m,'cancelled',null,null);
+    else mark(m,'complete',ia?b.id:a.id,ia?a.id:b.id,{a:ia?0:w,b:ib?0:w,forfeit:true});
+    return true;
+  }
+  return false;
+}
 export function settle(c:Competition){
   let changed=true;
   while(changed){
     changed=false;
-    for(const m of c.matches){
-      if(done(m))continue;
-      const [a,b]=sides(m,c.matches);if(!a.ready||!b.ready)continue;
-      if(a.id===null||b.id===null){mark(m,a.id||b.id?'bye':'cancelled',a.id||b.id,null);changed=true;continue;}
-      const ia=inactive(c,a.id),ib=inactive(c,b.id);
-      if(ia||ib){
-        const w=requiredWins(c,m);
-        if(ia&&ib)mark(m,'cancelled',null,null);
-        else mark(m,'complete',ia?b.id:a.id,ia?a.id:b.id,{a:ia?0:w,b:ib?0:w,forfeit:true});
-        changed=true;
-      }
-    }
+    for(const m of c.matches)if(settleMatch(c,m))changed=true;
   }
   if(c.status!=='tournament')return c;
   const eligible=c.matches.filter(m=>m.phase!=='robin');
@@ -452,4 +456,79 @@ export function qualifying(c:Competition):string[]{
   const result:string[]=[];
   for(let rank=0;rank<c.settings.advancePerRobin;rank++)for(const list of lists)if(list[rank])result.push(list[rank].id);
   return result;
+}
+
+// Corrections run against a clone. A changed matchup invalidates old calls,
+// readiness and scores, but unaffected branches retain their results.
+function snapshot(c:Competition,m:Match):CorrectionSnapshot{
+  const [a,b]=sides(m,c.matches);
+  return {matchId:m.id,phase:m.phase,playerA:a.id,playerB:b.id,state:m.state,...(m.result?{score:{...m.result}}:{})};
+}
+function qualificationKey(c:Competition){
+  try{return JSON.stringify(qualifying(c).sort());}catch{return null;}
+}
+export function planCorrection(c:Competition,matchId:string,score:Score){
+  const original=c.matches.find(m=>m.id===matchId);
+  if(!original||original.state!=='complete'||!original.result)fail('確定済みの結果を選択してください。');
+  const [a,b]=sides(original,c.matches);
+  if(!a.ready||!b.ready||!a.id||!b.id)fail('対戦相手が確定していません。');
+  if(!score||typeof score!=='object')fail('結果を入力してください。');
+  validateScore(c,original,score);
+  if(score.forfeit!==undefined&&typeof score.forfeit!=='boolean')fail('不戦勝の指定が不正です。');
+  if(score.forfeit&&Math.min(score.a,score.b)!==0)fail('不戦勝・不戦敗は負けLeg数を0にしてください。');
+  const normalized:Score={a:score.a,b:score.b,...(score.statsA!==undefined?{statsA:score.statsA}:{}),...(score.statsB!==undefined?{statsB:score.statsB}:{}),...(score.forfeit?{forfeit:true}:{})};
+  const next=structuredClone(c),m=next.matches.find(x=>x.id===matchId)!;
+  const winner=score.a>score.b?a.id:b.id,loser=score.a>score.b?b.id:a.id;
+  if(original.result.forfeit&&winner!==original.winner&&inactive(next,winner))fail('棄権・削除済み選手を不戦勝から勝者へ変更できません。');
+  mark(m,'complete',winner,loser,normalized);
+  const affected:CorrectionSnapshot[]=[];
+  const invalidated:Match[]=[];
+  const archive=(old:Match)=>{affected.push(snapshot(c,old));invalidated.push(old);};
+  let redraw=false;
+  if(m.phase==='robin'&&c.tournamentEntrants?.length){
+    const before=qualificationKey(c),after=qualificationKey(next);
+    // If the cutoff cannot be resolved, require a fresh qualification decision.
+    if(before!==after||after===null){
+      redraw=true;for(const old of c.matches.filter(x=>x.phase!=='robin'))archive(old);
+      next.matches=next.matches.filter(x=>x.phase==='robin');
+      delete next.tournamentEntrants;delete next.champion;next.status='robin';
+    }
+  }else if(m.phase!=='robin'&&winner!==original.winner){
+    // Schedule arrays are topological: WB, LB, then final.
+    for(let i=0;i<next.matches.length;i++){
+      const x=next.matches[i];
+      if(x.phase==='robin'||x.id===matchId||x.id==='F2')continue;
+      const old=c.matches.find(v=>v.id===x.id)!;
+      if(JSON.stringify(sides(old,c.matches))===JSON.stringify(sides(x,next.matches)))continue;
+      archive(old);
+      next.matches[i]={id:x.id,phase:x.phase,round:x.round,a:x.a,b:x.b,robinIds:x.robinIds,state:'waiting'};
+      settleMatch(next,next.matches[i]);
+    }
+    const oldReset=c.matches.find(x=>x.id==='F2');
+    if(oldReset&&m.id!=='F2'){
+      const f=next.matches.find(x=>x.id==='F1')!;
+      const [fa,fb]=sides(f,next.matches);
+      const stillRequired=done(f)&&f.winner===fb.id&&fa.id&&fb.id&&!inactive(next,fa.id)&&!inactive(next,fb.id);
+      if(!stillRequired||oldReset.a.id!==fa.id||oldReset.b.id!==fb.id){
+        archive(oldReset);next.matches=next.matches.filter(x=>x.id!=='F2');
+      }
+    }
+  }
+  // A correction to a final (including a reset final) can reopen or finish
+  // an event. The engine recomputes champion and calls after confirmation.
+  if(m.phase!=='robin'){next.status='tournament';delete next.champion;}
+  const signature=JSON.stringify({revision:c.correctionRevision??0,status:c.status,original,score:normalized,redraw,entrants:c.tournamentEntrants,invalidated,players:c.players.map(p=>[p.id,!!p.withdrawn,!!p.deleted]),settings:c.settings});
+  return {next,affected,redraw,signature,before:snapshot(c,original),after:normalized};
+}
+export function correctResult(c:Competition,matchId:string,score:Score,adminId:string,signature:unknown,now=Date.now()){
+  const plan=planCorrection(c,matchId,score);
+  if(signature!==plan.signature)fail('RETRY_OPERATION');
+  const next=plan.next;
+  next.correctionRevision=(c.correctionRevision??0)+1;
+  (next.corrections??=[]).push({at:now,adminId,before:plan.before,after:plan.after,affected:plan.affected,redraw:plan.redraw,...(plan.redraw?{previousEntrants:[...c.tournamentEntrants!]}:{})});
+  allocate(next,now);
+  // Delete absent optional fields too, not just copy existing keys.
+  for(const key of Object.keys(c) as (keyof Competition)[])if(!(key in next))delete c[key];
+  Object.assign(c,next);
+  return c;
 }

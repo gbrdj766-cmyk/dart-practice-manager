@@ -40,6 +40,7 @@ function errorMessage(error: unknown) {
     'auth/operation-not-allowed': 'メール認証の利用設定が完了していません。管理者にお問い合わせください。',
     'auth/requires-recent-login': '安全のため再ログインしてからお試しください。',
     'auth/user-disabled': 'このアカウントは利用できません。',
+    PREVIEW_TEST_ONLY: 'テスト専用アカウントです。本番用のメールアドレスで登録・ログインしてください。',
     PREVIEW_TEST_ACCOUNT_REQUIRED: 'テスト用アカウント（メールアドレスの@直前に+dart-preview-1などを付けたもの）を使用してください。',
     PREVIEW_PRODUCTION_ACCOUNT: '本番の記録に紐付いているアカウントはテスト環境では使えません。',
     SESSION_INVALID: 'ログイン状態が無効です。再ログインしてください。',
