@@ -1227,6 +1227,7 @@ export default {
           return json({
             ok: response.ok && authResponse.ok,
             environment: 'preview',
+            release: 'shared-account-release-candidate-2',
             serviceAccountMatches,
             authentication: 'connected',
             firestore: response.ok ? 'connected' : 'failed',
@@ -1243,6 +1244,7 @@ export default {
           authentication: 'connected',
           firestore: 'connected',
           environment: token.preview ? 'preview' : 'production',
+          release: 'shared-account-release-candidate-2',
         });
       }
 
