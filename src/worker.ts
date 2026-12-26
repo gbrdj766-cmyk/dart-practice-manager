@@ -1,4 +1,4 @@
-import { accountState, create, deleteAccountStep, linkedParticipantId, patch, practiceLinkWrites, statePath, withdrawPractice } from './accountLifecycle.ts';
+import { accountState, create, deleteAccountStep, linkedParticipantId, patch, practiceLinkWrites, statePath, withdrawPractice, revokeAllSessions } from './accountLifecycle.ts';
 import type { Store, StoredDocument, Write } from './accountLifecycle.ts';
 
 interface Env {
@@ -327,8 +327,8 @@ async function handleAccount(request: Request, path: string): Promise<Response> 
   if (path === '/api/account/status' && request.method === 'GET') return json({ state: accountState(state), displayName: account.displayName });
   if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
   if (path === '/api/account/logout-all') {
-    const response = await store.auth('update', { localId: account.uid, validSince: String(Math.floor(Date.now() / 1000)) });
-    if (!response.ok) return json({ error: 'AUTH_REVOKE_FAILED' }, 503);
+    const result = await revokeAllSessions(store, ctx.path, state, account.uid);
+    if (result !== 'ok') return json({ error: result }, result === 'RETRY_OPERATION' ? 409 : 503);
     return json({ loggedOutAll: true });
   }
   if (path === '/api/account/withdraw' || path === '/api/account/delete') {

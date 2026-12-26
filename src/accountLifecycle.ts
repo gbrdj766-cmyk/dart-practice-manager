@@ -60,6 +60,14 @@ export function accountState(document: StoredDocument | null): AccountState {
   if (data.deleting === true) return 'deleting';
   return data.practiceWithdrawn === true ? 'withdrawn' : 'active';
 }
+// Versioned clear before Auth revocation. A registration authenticated before
+// this cutoff cannot restore a device even if the request was already in flight.
+export async function revokeAllSessions(store:Store,path:string,state:StoredDocument|null,uid:string){
+  const since=Math.floor(Date.now()/1000);
+  if(!await store.commit([patch(path,{tournamentPushDevicesJson:undefined,notificationLogoutAt:since},state)]))return 'RETRY_OPERATION';
+  const response=await store.auth('update',{localId:uid,validSince:String(since)});
+  return response.ok?'ok':'AUTH_REVOKE_FAILED';
+}
 export function commonAccountUsable(document: StoredDocument | null) { return decodeFields(document).deleting !== true; }
 
 // Use these writes in the SAME commit as every new account-linked record.
@@ -133,7 +141,7 @@ export type DeleteStep = { done: boolean; retry?: boolean; stage: 'locked' | 're
 // perform it with a version precondition, so interrupted sessions can resume.
 export async function deleteAccountStep(store: Store, path: string, state: StoredDocument | null, uid: string): Promise<DeleteStep> {
   if (accountState(state) !== 'deleting') {
-    const locked = await store.commit([patch(path, { deleting: true }, state)]);
+    const locked = await store.commit([patch(path, { deleting: true, tournamentPushDevicesJson: undefined }, state)]);
     return { done: false, retry: !locked, stage: 'locked' };
   }
 

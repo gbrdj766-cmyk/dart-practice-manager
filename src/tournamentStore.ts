@@ -1,7 +1,7 @@
 import { decodeFields, digest, docName, patch, remove } from './accountLifecycle.ts';
 import type { Store, StoredDocument, Write } from './accountLifecycle.ts';
 import type { Competition } from './competition.ts';
-import { withdraw } from './competition.ts';
+import { withdraw, nextCallAction } from './competition.ts';
 
 export async function tournamentMemberId(tournamentId:string,uid:string){return 'player-'+await digest(JSON.stringify(['tournament-member',tournamentId,uid]));}
 export function tournamentLinkWrites(path:string, state:StoredDocument|null,id:string):Write[]{
@@ -17,10 +17,11 @@ export function parseCompetition(doc:StoredDocument|null):Competition|null{
   return state;
 }
 export function serializedCompetition(c:Competition){
+  const nextActionAt=nextCallAction(c);
   const body=JSON.stringify(c);
   // Leave margin for Firestore's document metadata and encoding overhead.
   if(new TextEncoder().encode(body).length>800_000)throw new Error('TOURNAMENT_SIZE_LIMIT');
-  return {title:c.title,status:c.status,createdAt:c.createdAt,stateJson:body};
+  return {title:c.title,status:c.status,createdAt:c.createdAt,stateJson:body,nextActionAt};
 }
 export async function cleanupTournamentLink(store:Store,path:string,uid:string,link:StoredDocument):Promise<boolean>{
   const id=String(decodeFields(link).tournamentId||'');
@@ -35,8 +36,14 @@ export async function cleanupTournamentLink(store:Store,path:string,uid:string,l
     withdraw(c,playerId,true);
     if(c.ownerId===playerId)c.ownerId='';
     c.admins=c.admins.filter(x=>x!==playerId);
-    writes.push(patch(tournamentPath,serializedCompetition(c),stored));
+    const accounts=memberAccounts(stored);delete accounts[playerId];
+    writes.push(patch(tournamentPath,{...serializedCompetition(c),memberAccountsJson:JSON.stringify(accounts)},stored));
   }
   writes.push(remove(linkPath,link));
   return store.commit(writes);
+}
+
+// Private server-only mapping; never included in the participant-facing state.
+export function memberAccounts(doc:StoredDocument|null):Record<string,string>{
+  const data=decodeFields(doc);return JSON.parse(String(data.memberAccountsJson||'{}'));
 }

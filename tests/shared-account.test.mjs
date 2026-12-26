@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { before, after, test } from 'node:test';
 import worker from '../src/worker.ts';
-import { tournamentMemberId, serializedCompetition } from '../src/tournamentStore.ts';
+import { tournamentMemberId, serializedCompetition, memberAccounts } from '../src/tournamentStore.ts';
 import * as E from '../src/competition.ts';
 import { statePath, DELETED_NAME } from '../src/accountLifecycle.ts';
 
@@ -200,9 +200,13 @@ test('simultaneous registration from two devices returns one stable participant'
 
 test('all-device logout revokes previously issued JWTs, but permits a fresh login', async () => {
   const uid = 'multi-logout';
+  const path = await statePath(uid);
+  docs.set(path,doc(path,encodeFields({tournamentPushDevicesJson:JSON.stringify([{token:'device',at:100}])})));
   const oldToken = await jwt({ sub: uid });
   assert.equal((await call('/api/account/status', { token: oldToken })).body.state, 'active');
   assert.equal((await call('/api/account/logout-all', { token: oldToken, method: 'POST' })).body.loggedOutAll, true);
+  assert.equal(docs.get(path).fields.tournamentPushDevicesJson,undefined);
+  assert.ok(docs.get(path).fields.notificationLogoutAt);
   assert.equal((await call('/api/session', { token: oldToken, method: 'POST' })).status, 401);
   const since = Number(authUsers.get(uid).validSince);
   const newToken = await jwt({ sub: uid, auth_time: since + 1 });
@@ -315,10 +319,12 @@ test('deletion through practice cleans active tournament and preserves prior res
   E.submitResult(c,m.id,player,{a:2,b:1,statsA:55,statsB:40},true);
   const result=structuredClone(m.result);
   const tp='/tournaments/'+event;
-  docs.set(tp,doc(tp,encodeFields(serializedCompetition(c))));
+  docs.set(tp,doc(tp,encodeFields({...serializedCompetition(c),memberAccountsJson:JSON.stringify({[player]:path,[opponent]:'/sharedAccountStates/other'})})));
+  docs.set(path,doc(path,encodeFields({tournamentPushDevicesJson:JSON.stringify([{token:'device',at:100}])})));
   docs.set(path+'/tournamentLinks/'+event,doc(path+'/tournamentLinks/'+event,encodeFields({tournamentId:event})));
   const first=await call('/api/account/delete',{method:'POST',claims:{sub:uid}});
   assert.equal(first.body.stage,'locked');
+  assert.equal(docs.get(path).fields.tournamentPushDevicesJson,undefined);
   assert.ok(authUsers.has(uid));
   const second=await call('/api/account/delete',{method:'POST',claims:{sub:uid}});
   assert.equal(second.body.stage,'records');
@@ -328,6 +334,8 @@ test('deletion through practice cleans active tournament and preserves prior res
   assert.equal(saved.players.find(p=>p.id===opponent).name,'Same name');
   assert.ok(saved.players.find(p=>p.id===player).withdrawn);
   assert.ok(!saved.admins.includes(player));assert.equal(saved.ownerId,'');
+  assert.equal(memberAccounts(docs.get(tp))[player],undefined);
+  assert.ok(memberAccounts(docs.get(tp))[opponent]);
   assert.deepEqual(saved.matches.find(x=>x.id===m.id).result,result);
   assert.ok(saved.matches.filter(x=>x.id!==m.id&&E.sides(x,saved.matches).some(s=>s.id===player)).every(x=>x.result?.forfeit===true));
   assert.ok(!docs.has(path+'/tournamentLinks/'+event));

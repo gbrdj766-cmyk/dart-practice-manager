@@ -4,11 +4,17 @@ export type Robin = { id: string; players: string[]; boards: string[] };
 export type Phase = 'robin' | 'winners' | 'losers' | 'final';
 export type Source = { type:'player'; id:string|null } | { type:'winner'|'loser'; id:string };
 export type Score = { a:number; b:number; statsA?:number; statsB?:number; forfeit?:boolean };
+export type Notice = {at:number;sentA?:number;sentB?:number;attemptAt?:number};
+export type CallNotice = Notice & {board:string};
+export type Resend = {id:string;kind:'call'|'pre';noticeAt:number;board?:string;playerId:string;adminId:string;at:number;attemptAt?:number;sentAt?:number;outcome?:'accepted'|'failed'|'cancelled'};
 export type Match = {
   id:string; phase:Phase; round:number; a:Source; b:Source; robinIds:string[];
   state:'waiting'|'called'|'playing'|'complete'|'bye'|'cancelled';
   result?:Score; winner?:string|null; loser?:string|null; board?:string;
   calledAt?:number; readyA?:boolean; readyB?:boolean; rescue?:'pending'|'accepted';
+  callHistory?:CallNotice[];
+  preNotice?:Notice;
+  resends?:Resend[];
   confirmations?:{ [playerId:string]:Score };
 };
 export type Format = 'robin-tournament'|'tournament-only';
@@ -123,6 +129,21 @@ export function replaceRobinPlayer(c:Competition,firstId:string,secondId:string,
   for(const r of c.robins)r.players=r.players.map(p=>p===firstId?secondId:p===secondId?firstId:p);
   c.matches=robinSchedule(c.robins,games);return c;
 }
+// Replace all draw slots in one atomic operation, preserving the assigned
+// boards and group sizes. Validate the complete draft before changing state.
+export function setRobinDraw(c:Competition,ids:string[]){
+  if(c.status!=='draw'||!c.robins.length)fail('ロビン開始前のみ変更できます。');
+  const previous=c.robins.flatMap(r=>r.players);
+  if(!Array.isArray(ids)||ids.length!==previous.length||unique(ids).length!==ids.length)fail('参加者が重複しているか、枠数が一致しません。');
+  const playerIds=new Set(c.players.map(p=>p.id));
+  const active=c.players.filter(p=>!p.deleted&&!p.withdrawn).map(p=>p.id);
+  if(ids.some(id=>!playerIds.has(id))||active.some(id=>!ids.includes(id))||ids.some(id=>!active.includes(id)&&!previous.includes(id)))fail('登録済み参加者をすべて割り当ててください。');
+  const games=c.matches.filter(m=>m.phase==='robin'&&(m.a.id===previous[0]||m.b.id===previous[0])).length;
+  let offset=0;
+  const robins=c.robins.map(r=>{const players=ids.slice(offset,offset+r.players.length);offset+=r.players.length;return {...r,players};});
+  const matches=robinSchedule(robins,games);
+  c.robins=robins;c.matches=matches;return c;
+}
 export function resolveSource(source:Source,matches:Match[]):{ready:boolean;id:string|null}{
   if(source.type==='player')return {ready:true,id:source.id};
   const m=matches.find(m=>m.id===source.id);
@@ -180,10 +201,18 @@ export function changeTournamentSeed(c:Competition,index:number,replacement:stri
   if(c.tournamentEntrants.some((id,i)=>id===replacement&&i!==index))fail('参加者が重複しています。');
   c.tournamentEntrants[index]=replacement;return c;
 }
+export function setTournamentDraw(c:Competition,ids:string[]){
+  if(!((c.status==='draw'&&c.settings.format==='tournament-only')||(c.status==='robin'&&c.matches.filter(m=>m.phase==='robin').every(done))))fail('本戦開始前のみ変更できます。');
+  const previous=c.tournamentEntrants;
+  if(!previous||!Array.isArray(ids)||ids.length!==previous.length||unique(ids).length!==ids.length)fail('参加者が重複しているか、枠数が一致しません。');
+  const eligible=c.players.filter(p=>!p.deleted&&!p.withdrawn).map(p=>p.id);
+  if(ids.some(id=>!eligible.includes(id)&&!previous.includes(id)))fail('登録済み参加者を選択してください。');
+  c.tournamentEntrants=[...ids];return c;
+}
 export function startTournament(c:Competition,orderedEntrants:string[]){
   if(!(c.status==='draw'&&c.settings.format==='tournament-only')&&!(c.status==='robin'&&c.matches.filter(m=>m.phase==='robin').every(done)))fail('本戦を開始できません。');
-  const active=new Set(c.players.filter(p=>!p.deleted&&!p.withdrawn).map(p=>p.id));
-  if(orderedEntrants.some(id=>!active.has(id)))fail('参加できない選手が含まれています。');
+  const registered=new Set(c.players.map(p=>p.id));
+  if(orderedEntrants.some(id=>!registered.has(id)))fail('登録されていない選手が含まれています。');
   c.matches=[...c.matches.filter(m=>m.phase==='robin'),...tournamentSchedule(orderedEntrants,c.settings.elimination)];
   c.tournamentEntrants=[...orderedEntrants];c.status='tournament';c.startedAt??=Date.now();settle(c);return c;
 }
@@ -241,13 +270,74 @@ export function robinFinished(c:Competition,id:string){
   const matches=c.matches.filter(m=>m.phase==='robin'&&m.robinIds.includes(id));
   return matches.length>0&&matches.every(done);
 }
+export function currentCall(m:Match):CallNotice|undefined{
+  const notice=m.callHistory?.at(-1);return m.state==='called'&&notice?.board===m.board?notice:undefined;
+}
+export function ensureCall(m:Match,now=Date.now()){
+  if(m.state!=='called'||!m.board)return undefined;
+  const old=currentCall(m);if(old)return old;
+  const notice:CallNotice={at:m.calledAt??now,board:m.board};(m.callHistory??=[]).push(notice);return notice;
+}
+export function callDeadline(c:Competition,m:Match){
+  const n=currentCall(m);if(!n||m.rescue||n.sentA===undefined||n.sentB===undefined)return undefined;
+  return Math.max(n.sentA,n.sentB)+c.settings.autoDisqualifyMinutes*60_000;
+}
+// Preview the next ready match for each occupied board. Do not announce
+// speculative opponents or steal a board belonging to another active robin.
+export function preNoticeCandidates(c:Competition):Match[]{
+  if(!c.settings.preNotice||!['robin','tournament'].includes(c.status))return [];
+  const occupied=new Set(c.matches.filter(m=>m.state==='called'||m.state==='playing').map(m=>m.board));
+  const ready=readyMatches(c),result:Match[]=[],selected=new Set<string>();
+  for(const board of c.settings.boards){
+    if(!occupied.has(board))continue;
+    const owners=c.robins.filter(r=>r.boards.includes(board));
+    const canBorrow=owners.length>0&&owners.every(r=>robinFinished(c,r.id));
+    const next=ready.find(m=>{
+      if(result.includes(m)||sides(m,c.matches).some(s=>s.id&&selected.has(s.id)))return false;
+      return c.status==='tournament'||canBorrow||m.robinIds.some(id=>owners.some(r=>r.id===id&&!robinFinished(c,id)));
+    });
+    if(!next)continue;
+    result.push(next);for(const side of sides(next,c.matches))if(side.id)selected.add(side.id);
+  }
+  return result;
+}
+export function resendNotice(c:Competition,m:Match,r:Resend):Notice|undefined{
+  if(!c.players.some(p=>p.id===r.playerId&&!p.withdrawn&&!p.deleted)||!sides(m,c.matches).some(s=>s.id===r.playerId))return undefined;
+  const n=r.kind==='call'?currentCall(m):preNoticeCandidates(c).includes(m)?m.preNotice:undefined;
+  return n&&n.at===r.noticeAt&&(r.kind==='pre'||(n as CallNotice).board===r.board)?n:undefined;
+}
+export function queueResend(c:Competition,matchId:string,kind:unknown,playerId:string,adminId:string,now=Date.now()){
+  const m=c.matches.find(x=>x.id===matchId);
+  if(!m|| (kind!=='call'&&kind!=='pre'))fail('通知を選択してください。');
+  const n=kind==='call'?currentCall(m):m.preNotice;
+  if(!n)fail('再送できる通知がありません。');
+  const r:Resend={id:crypto.randomUUID(),kind,noticeAt:n.at,...(kind==='call'?{board:(n as CallNotice).board}:{}),playerId,adminId,at:now};
+  if(!resendNotice(c,m,r))fail('現在の呼出・事前通知の対象者を選んでください。');
+  if(m.resends?.some(x=>x.playerId===playerId&&x.noticeAt===n.at&&x.kind===kind&&now-x.at<30_000))fail('同じ選手への再送は30秒以上あけてください。');
+  (m.resends??=[]).push(r);
+  return c;
+}
+export function nextCallAction(c:Competition,now=Date.now()){
+  const times:number[]=[];
+  for(const m of c.matches)for(const r of m.resends??[]){
+    if(r.attemptAt!==undefined||r.outcome)continue;
+    if(!resendNotice(c,m,r))r.outcome='cancelled';else times.push(r.at);
+  }
+  if(!['robin','tournament'].includes(c.status))return undefined;
+  for(const m of c.matches){if(m.state!=='called')continue;const n=ensureCall(m,now);if(!n)continue;
+    if(n.sentA===undefined||n.sentB===undefined)times.push(n.attemptAt===undefined?n.at:n.attemptAt+60_000);
+    else {const deadline=callDeadline(c,m);if(deadline!==undefined)times.push(deadline);}
+  }
+  if(preNoticeCandidates(c).some(m=>!m.preNotice))times.push(now);
+  return times.length?Math.min(...times):undefined;
+}
 export function allocate(c:Competition,now=Date.now()){
   settle(c);
   if(!['robin','tournament'].includes(c.status))return c;
   const used=new Set(c.matches.filter(m=>m.state==='called'||m.state==='playing').map(m=>m.board));
   // First pass: every board is reserved for its active owning robins.
   // The second pass can borrow only after ALL owners of a shared board end.
-  function assign(board:string,match:Match){match.board=board;match.state='called';match.calledAt=now;match.readyA=false;match.readyB=false;used.add(board);}
+  function assign(board:string,match:Match){match.board=board;match.state='called';match.calledAt=now;match.readyA=false;match.readyB=false;ensureCall(match,now);used.add(board);}
   for(const board of c.settings.boards){
     if(used.has(board))continue;
     const ready=readyMatches(c);
@@ -275,7 +365,8 @@ export function moveMatch(c:Competition,matchId:string,board:string,now=Date.now
     if(!readyMatches(c).some(x=>x.id===m.id))fail('まだ呼び出せない試合です。');
     m.state='called';m.calledAt=now;m.readyA=false;m.readyB=false;
   }
-  m.board=board;return c;
+  if(m.state==='called'&&m.board!==board){m.calledAt=now;m.readyA=false;m.readyB=false;}
+  m.board=board;ensureCall(m,now);return c;
 }
 export function arrive(c:Competition,matchId:string,playerId:string){
   const m=c.matches.find(m=>m.id===matchId);if(!m||!['called','playing'].includes(m.state))fail('呼び出し中の試合ではありません。');
@@ -294,7 +385,8 @@ export function resolveRescue(c:Competition,matchId:string,accept:boolean){
 export function expireCalls(c:Competition,now=Date.now()){
   if(!['robin','tournament'].includes(c.status))return c;
   for(const m of c.matches){
-    if(m.state!=='called'||m.rescue||m.calledAt===undefined||now-m.calledAt<c.settings.autoDisqualifyMinutes*60_000)continue;
+    const deadline=callDeadline(c,m);
+    if(deadline===undefined||now<deadline)continue;
     const [a,b]=sides(m,c.matches),w=requiredWins(c,m);
     if(m.readyA&&!m.readyB)mark(m,'complete',a.id,b.id,{a:w,b:0,forfeit:true});
     else if(m.readyB&&!m.readyA)mark(m,'complete',b.id,a.id,{a:0,b:w,forfeit:true});
